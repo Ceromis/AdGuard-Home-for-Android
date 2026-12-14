@@ -30,20 +30,24 @@ dns:
   ratelimit_subnet_len_ipv6: 56
   ratelimit_whitelist: []
   refuse_any: true
+  # 上游必须写成 IP 直连 DoH：模块把系统 DNS 指向本机，AGH 解析自身上游域名
+  # 时会打回自己（bootstrap 一旦不可用就是无限递归）。域名形态的上游曾造成同一秒
+  # 806 条 doh-pure.onedns.net / doh.360.cn 查询，查询数被瞬间拉高。见 1.2.9-beta3。
+  # 腾讯与 360 的 IP 型 DoH 共同负载均衡，避免仅依赖同一服务商。
   upstream_dns:
-    - https://doh.pub/dns-query
-    - https://doh.360.cn/dns-query
+    - https://1.12.12.12/dns-query
+    - https://120.53.53.53/dns-query
+    - https://101.226.4.6/dns-query
+    - https://218.30.118.6/dns-query
   upstream_dns_file: ""
   bootstrap_dns:
     - 180.184.1.1
     - 180.184.2.2
-    - 223.5.5.5
-    - 119.29.29.29
     - 2400:7fc0:849e:200::4
     - 2404:c2c0:85d8:901::4
   fallback_dns:
-    - https://doh-pure.onedns.net/dns-query
-    - https://doh.360.cn/dns-query
+    - https://123.125.81.6/dns-query
+    - https://101.101.101.101/dns-query
   upstream_mode: load_balance
   fastest_timeout: 1s
   allowed_clients: []
@@ -116,7 +120,7 @@ statistics:
   ignored_enabled: false
 filters:
   - enabled: true
-    url: https://raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt
+    url: https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt
     name: GOODBYEADS
     id: 1721861846
   - enabled: true
@@ -129,7 +133,7 @@ filters:
     id: 1735560833
 whitelist_filters:
   - enabled: true
-    url: https://raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt
+    url: https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt
     name: GOODBYEADS
     id: 1721861844
 user_rules:
@@ -1333,6 +1337,8 @@ user_rules:
   - '@@||ccc-x.jd.com^$important'
   - '@@||knicks.jd.com^$important'
   - '@@||second-floor-pro.pf.jd.com^$important'
+  - '#对京东的加强拦截规则'
+  - '||sdkfp.jd.com^$important'
   - '#针对网上国网App的误杀放行规则'
   - '@@||tdid.m.qq.com^$important'
   - '#针对城市英雄小程序误杀放行规则'
@@ -1419,6 +1425,28 @@ user_rules:
   - '@@||xn--9swa.com^$important'
   - '#针对神马搜索的误杀放行规则'
   - '@@||m.sm.cn^$important'
+
+  # ---- 1.2.9: 同步 2026-11-09 Beta 新增的自定义规则条目 ----
+  - '||adsfile.kugou.com^$important'
+  - '@@||xn--ehqx35aimmzwv.com^$important'
+  - '#屏蔽顺丰同城更新检测域名'
+  - '||goic.sf-express.com^$important'
+  - '||ccsp-egmas.sf-express.com^$important'
+  - '#'
+  - '||xaywl.top^$important'
+  - '||z7e9h3es.top^$important'
+  - '||etgahx.cn^$important'
+  - '||33495737.com^$important'
+  - '||v38w6w.top^$important'
+  - '||afxgnjg.cn^$important'
+  - '||7hgwx.com^$important'
+  - '||275ldy0608.cc^$important'
+  - '||2750249.cc^$important'
+  - '||api-dc2-prod-08.cyou^$important'
+  - '||elsmjsttx.cc^$important'
+  - '||yvresguot.cc^$important'
+  - '||moiqlwyyfmauwpyhcfezmtnxz.com^$important'
+  - '@@||pages-fast.m.taobao.com^$important'
 dhcp:
   enabled: false
   interface_name: ""
@@ -1492,4 +1520,4 @@ os:
   group: ""
   user: ""
   rlimit_nofile: 0
-schema_version: 34
+schema_version: 35

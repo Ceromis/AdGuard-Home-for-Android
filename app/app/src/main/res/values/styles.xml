@@ -6,4 +6,14 @@
         <item name="android:statusBarColor">#F6F8FC</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+    <style name="ManagerStartingBase" parent="AppTheme">
+        <item name="android:windowBackground">@color/splash_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">@color/splash_background</item>
+        <item name="android:navigationBarColor">@color/splash_background</item>
+    </style>
+    <style name="ManagerStartingTheme" parent="ManagerStartingBase">
+        <item name="android:windowBackground">@drawable/manager_launch</item>
+    </style>
 </resources>
+

@@ -38,7 +38,7 @@ RESOLVER_LOG=$DATA_DIR/logs/resolver.log                       # DNS 设置器�
 LOG_FILE=$DATA_DIR/logs/AdGuardHome.log                        # 主控制日志
 
 # --- 并发控制 ---
-CONTROL_LOCK=$DATA_DIR/control.lock                            # 控制锁目录（防止并发操作）
+CONTROL_LOCK=$DATA_DIR/work/control-dir.lock                            # 控制锁目录（防止并发操作）
 
 # --- CA 证书 ---
 CA_BUNDLE=$DATA_DIR/work/cacerts.pem                           # Android 系统 CA 合并包（放进 work 运行时目录）
@@ -82,11 +82,30 @@ portable_sleep() {
 }
 
 # ------------------------------------------------------------------------------
+# boot_seconds - 读取 /proc/uptime 的单调秒数。
+# 1.2.9-beta2: 部分 ROM 的 toybox / date applet 缺失(执行报
+# "No such file or directory"),依赖 date +%s 的定时器会退化成"永远不过期"。
+# 所有 DNSResolver 相关的 TTL 统一改用这个只读内建实现的时钟。
+# ------------------------------------------------------------------------------
+boot_seconds() {
+  local up rest
+  IFS=' ' read -r up rest < /proc/uptime 2>/dev/null || return 1
+  up=${up%%.*}
+  case "$up" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$up"
+}
+
+# 一次验证失败后的重试窗口(秒)。旧实现把 boot_id|netid 永久写进
+# resolver_blocked,一次上游超时就会让整轮开机都不再尝试 DNS 接管。
+RESOLVER_BLOCKED_TTL=60
+
+# ------------------------------------------------------------------------------
 # 统一运行时状态 (adgyaml)
 # 读写实现集中在 system/bin/aghstate,所有标记共用一个文件。
 # ------------------------------------------------------------------------------
 . "$AGH_STATE_LIB" 2>/dev/null || :
 state_init >/dev/null 2>&1 || :
+. "$MODDIR/system/bin/aghapps" || exit 1
 
 # ------------------------------------------------------------------------------
 # log - 记录日志到控制日志文件
@@ -101,162 +120,36 @@ log() {
 # ==============================================================================
 # 控制锁管理
 # ==============================================================================
-# 使用目录作为原子锁（mkdir 是原子操作）
-# 锁文件结构：$CONTROL_LOCK/owner 包含 "pid=<PID> action=<action>"
-#
-# 设计要点：
-#   1. 使用 mkdir 实现原子锁获取
-#   2. 通过 PID 和进程名验证锁持有者是否存活
-#   3. 检测僵尸进程和超时进程
-#   4. 自动清理过期锁（60 秒超时）
-# ==============================================================================
-
-# ------------------------------------------------------------------------------
-# cleanup_stale_lock - 清理残留的控制锁
-# 功能：在脚本启动时自动清理可能残留的锁目录
-#       解决进程被 SIGKILL 后 trap 无法执行导致的锁残留问题
-# ------------------------------------------------------------------------------
-cleanup_stale_lock() {
-  local lock_pid lock_action lock_age now
-  [ -d "$CONTROL_LOCK" ] || return 0                           # 锁目录不存在则跳过
-
-  # 没有 owner 文件的孤立锁目录
-  if [ ! -f "$CONTROL_LOCK/owner" ]; then
-    rm -rf "$CONTROL_LOCK" 2>/dev/null
-    log "removed orphan control lock directory"
-    return 0
-  fi
-
-  # 读取锁的持有者信息
-  lock_pid=$(sed -n 's/^pid=\([0-9][0-9]*\).*/\1/p' "$CONTROL_LOCK/owner" 2>/dev/null | sed -n '1p')
-  lock_action=$(sed -n 's/^action=//p' "$CONTROL_LOCK/owner" 2>/dev/null | sed -n '1p')
-
-  # 检查持有锁的进程是否已死亡
-  if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
-    rm -rf "$CONTROL_LOCK" 2>/dev/null
-    log "cleaned stale control lock (dead pid=$lock_pid, action=$lock_action)"
-    return 0
-  fi
-
-  # 检查锁文件年龄，超过 60 秒视为过期
-  now=$(portable_date +%s 2>/dev/null)
-  if [ -n "$now" ] && [ -f "$CONTROL_LOCK/owner" ]; then
-    if command -v stat >/dev/null 2>&1; then
-      lock_age=$(stat -c %Y "$CONTROL_LOCK/owner" 2>/dev/null)
-    else
-      lock_age=$(ls -l --time=ctime "$CONTROL_LOCK/owner" 2>/dev/null | awk '{print $6}')
-    fi
-    if [ -n "$lock_age" ] && [ -n "$now" ]; then
-      lock_age=$((now - lock_age))
-      if [ "$lock_age" -ge 60 ]; then
-        rm -rf "$CONTROL_LOCK" 2>/dev/null
-        log "cleaned stale control lock (age=${lock_age}s, pid=$lock_pid, action=$lock_action)"
-        return 0
-      fi
-    fi
-  fi
-
-  return 0
-}
-
-# 启动时清理残留的控制锁(函数必须先定义再调用,否则 stderr 会污染控制桥输出)
-cleanup_stale_lock
-
-# ------------------------------------------------------------------------------
-# acquire_control_lock - 获取控制锁
-# 参数：$1 = 当前执行的操作名称
-# 返回：0 = 成功获取锁，1 = 无法创建数据目录，75 = 锁被占用（busy）
-#
-# 锁机制说明：
-#   - 使用 mkdir 作为原子操作（在文件系统级别是原子的）
-#   - 锁目录：$CONTROL_LOCK/
-#   - 锁文件：$CONTROL_LOCK/owner（记录 PID 和操作名称）
-#   - 等待超时：15 秒
-#
-# 锁清理策略：
-#   1. 锁文件超过 30 秒 → 强制释放
-#   2. 持有锁的进程已死亡 → 释放锁
-#   3. 持有锁的进程是僵尸进程 → 释放锁
-#   4. 持有锁的 shell 进程运行超过 120 秒 → 强制终止并释放锁
-#   5. 正常退出时通过 trap 自动释放锁
-# ------------------------------------------------------------------------------
+# A kernel lock is released even after a crash. Never steal a live operation's
+# lock on a timer or remove it from a read-only status check.
 acquire_control_lock() {
-  local waited=0 owner lock_pid lock_action lock_age now
-  mkdir -p "$DATA_DIR" 2>/dev/null || return 1
-
-  # 循环尝试获取锁
+  local waited=0 owner
+  mkdir -p "$DATA_DIR/work" || return 1
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$DATA_DIR/work/aghctl.lock" || return 1
+    while ! flock -n 0 <&9; do
+      case "$1" in sync|resolver-sync) return 75 ;; esac
+      [ "$waited" -lt 15 ] || { log "control busy: $1"; return 75; }
+      portable_sleep 1
+      waited=$((waited+1))
+    done
+    return 0
+  fi
   while ! mkdir "$CONTROL_LOCK" 2>/dev/null; do
-    # 锁已存在，检查锁的持有者
-    if [ -f "$CONTROL_LOCK/owner" ]; then
-      lock_pid=$(sed -n 's/^pid=\([0-9][0-9]*\).*/\1/p' "$CONTROL_LOCK/owner" 2>/dev/null | sed -n '1p')
-      lock_action=$(sed -n 's/^action=//p' "$CONTROL_LOCK/owner" 2>/dev/null | sed -n '1p')
-
-      # 检查锁文件年龄，超过 30 秒视为过期
-      if [ -f "$CONTROL_LOCK/owner" ]; then
-        now=$(portable_date +%s 2>/dev/null)
-        if [ -n "$now" ]; then
-          if command -v stat >/dev/null 2>&1; then
-            lock_age=$(stat -c %Y "$CONTROL_LOCK/owner" 2>/dev/null)
-          else
-            lock_age=$(ls -l --time=ctime "$CONTROL_LOCK/owner" 2>/dev/null | awk '{print $6}')
-          fi
-          if [ -n "$lock_age" ] && [ -n "$now" ]; then
-            lock_age=$((now - lock_age))
-            if [ "$lock_age" -ge 30 ]; then
-              log "stale control lock detected (age=${lock_age}s, pid=$lock_pid, action=$lock_action); forcibly releasing"
-              rm -rf "$CONTROL_LOCK" 2>/dev/null
-              continue
-            fi
-          fi
-        fi
-      fi
-
-      # 检查持有锁的进程是否存活
-      if [ -n "$lock_pid" ]; then
-        if ! kill -0 "$lock_pid" 2>/dev/null; then
-          # 进程不存在，检查是否是僵尸进程
-          if [ -f "/proc/$lock_pid/status" ]; then
-            local state=$(grep '^State:' "/proc/$lock_pid/status" 2>/dev/null | awk '{print $2}')
-            if [ "$state" = "Z" ]; then
-              log "zombie process detected as lock owner (pid=$lock_pid); releasing lock"
-              rm -rf "$CONTROL_LOCK" 2>/dev/null
-              continue
-            fi
-          fi
-          # 进程已完全退出，释放锁
-          rm -rf "$CONTROL_LOCK" 2>/dev/null
-          continue
-        fi
-
-        # 进程存活，检查是否是卡死的 shell 进程
-        if [ -f "/proc/$lock_pid/comm" ]; then
-          local proc_name=$(cat "/proc/$lock_pid/comm" 2>/dev/null)
-          if [ "$proc_name" = "sh" ] || [ "$proc_name" = "busybox" ]; then
-            local proc_start=$(stat -c %Y "/proc/$lock_pid" 2>/dev/null)
-            if [ -n "$proc_start" ] && [ -n "$now" ]; then
-              local proc_age=$((now - proc_start))
-              if [ "$proc_age" -ge 120 ]; then
-                log "hung shell process detected (pid=$lock_pid, age=${proc_age}s, action=$lock_action); killing and releasing lock"
-                kill -9 "$lock_pid" 2>/dev/null
-                rm -rf "$CONTROL_LOCK" 2>/dev/null
-                continue
-              fi
-            fi
-          fi
-        fi
-      fi
-    fi
-
-    # 等待锁释放，最多等待 15 秒
-    [ "$waited" -ge 15 ] && { log "control action busy; refusing overlapping operation: $1"; return 75; }
+    owner=$(cat "$CONTROL_LOCK/pid" 2>/dev/null)
+    case "$owner" in
+      ''|*[!0-9]*|0*|1) [ "$waited" -lt 3 ] || rmdir "$CONTROL_LOCK" 2>/dev/null ;;
+      *) if [ ! -d "/proc/$owner" ]; then
+           rm -f "$CONTROL_LOCK/pid"
+           rmdir "$CONTROL_LOCK" 2>/dev/null
+         fi ;;
+    esac
+    [ "$waited" -lt 15 ] || return 75
     portable_sleep 1
-    waited=$((waited + 1))
+    waited=$((waited+1))
   done
-
-  # 成功获取锁，记录持有者信息
-  echo "pid=$$ action=$1" > "$CONTROL_LOCK/owner"
-  # 注册退出时自动释放锁的 trap
-  trap 'rm -rf "$CONTROL_LOCK" 2>/dev/null' EXIT HUP INT TERM
+  echo "$$" > "$CONTROL_LOCK/pid" || return 1
+  trap 'if [ "$(cat "$CONTROL_LOCK/pid" 2>/dev/null)" = "$$" ]; then rm -f "$CONTROL_LOCK/pid"; rmdir "$CONTROL_LOCK" 2>/dev/null; fi' EXIT
   return 0
 }
 
@@ -264,26 +157,50 @@ acquire_control_lock() {
 # seed_filter_cache - 初始化离线过滤器缓存
 # 功能：将模块中预置的种子规则复制到工作目录
 #       这些是离线规则，在首次启动或远程更新失败时使用
-# 返回：0 = 复制了新规则，1 = 没有种子目录，1 = 缓存已存在
+# 返回：0 = 复制了新规则，1 = 缓存已存在，2 = 初始化失败
 # 过滤器 ID：
 #   - 1721861844, 1721861846: 预置过滤器
 #   - 1735560833, 1735560834: AdGuard DNS Filter 等
 # ------------------------------------------------------------------------------
+# Upgrade only byte-identical copies of the previous bundled snapshots.
+# Core downloads and user-edited files must win over offline defaults.
+is_old_seed() {
+  local expected actual
+  case "$1" in
+    1721861844) expected=da0160d0c57c6fd8da3a44c1bd3a50cc6f6d1e722a266a022828156c94f02017 ;;
+    1721861846) expected=047a64ab436e5539057aae2eaf74e173494eed7a56f49ab732591f7dee91f8ef ;;
+    1735560833) expected=1297ab574ce4929b146dffb6163032d61ffa6e853d2c90b3410d52d375d4dee4 ;;
+    1735560834) expected=b47c2280c9d6958599377128e4b2fdd30434e0d1ec1677cae29a89d32e4d6cfc ;;
+    *) return 1 ;;
+  esac
+  actual=$(sha256sum "$2" 2>/dev/null) || return 1
+  [ "${actual%% *}" = "$expected" ]
+}
+
 seed_filter_cache() {
-  local filter_id source target copied=1
-  [ -d "$SEED_FILTER_DIR" ] || return 1
-  mkdir -p "$FILTER_CACHE_DIR" || return 1
+  local filter_id source target tmp copied=1 failed=0 refreshed
+  refreshed=$(state_get seeds_20261214)
+  mkdir -p "$FILTER_CACHE_DIR" || return 2
   for filter_id in 1721861844 1721861846 1735560833 1735560834; do
     source=$SEED_FILTER_DIR/$filter_id.txt
     target=$FILTER_CACHE_DIR/$filter_id.txt
-    [ -s "$source" ] || continue                                    # 种子文件不存在或为空则跳过
-    if [ ! -s "$target" ]; then                                     # 缓存文件不存在才复制
-      cp "$source" "$target" || continue
-      chmod 600 "$target"
+    if [ -f "$target" ] && [ -s "$target" ]; then
+      [ "$refreshed" != 1 ] && is_old_seed "$filter_id" "$target" || continue
+    fi
+    tmp=$target.tmp.$$
+    if [ -s "$source" ] && [ ! -d "$target" ] &&
+       cp "$source" "$tmp" && [ -s "$tmp" ] && chmod 600 "$tmp" &&
+       mv -f "$tmp" "$target"; then
       copied=0
       log "seeded offline filter cache: $filter_id"
+    else
+      rm -f "$tmp"
+      failed=1
+      log "cannot seed offline filter cache: $filter_id"
     fi
   done
+  [ "$failed" -eq 0 ] || return 2
+  [ "$refreshed" = 1 ] || state_set seeds_20261214 1
   return "$copied"
 }
 
@@ -298,400 +215,28 @@ factory_rules() {
   cat "$backup"
 }
 
-# ------------------------------------------------------------------------------
-# 模板规则同步(直接复制替换)
-# 模块升级/版本变化时:用模板 user_rules 覆盖运行配置的同名段,
-# 并按模板重写 factory-user-rules.txt,保证"恢复出厂规则"拿到最新规则。
-# ------------------------------------------------------------------------------
-copy_template_rules() {
-  local template=$TEMPLATE_CONFIG
-  [ -s "$template" ] || return 0
-  mkdir -p "$DATA_DIR/work" 2>/dev/null
-
-  # 1) 出厂规则备份:纯规则文本(去掉 YAML 引号)
-  awk '
-    /^user_rules:/ { found = 1; next }
-    found && /^[a-zA-Z_]+:/ { exit }
-    found { print }
-  ' "$template" | sed "s/^  - //; s/^'//; s/'$//" > "$FACTORY_RULES_BACKUP.tmp.$$" 2>/dev/null || return 1
-  [ -s "$FACTORY_RULES_BACKUP.tmp.$$" ] || { rm -f "$FACTORY_RULES_BACKUP.tmp.$$"; return 1; }
-  chmod 600 "$FACTORY_RULES_BACKUP.tmp.$$" 2>/dev/null || :
-  mv "$FACTORY_RULES_BACKUP.tmp.$$" "$FACTORY_RULES_BACKUP" || { rm -f "$FACTORY_RULES_BACKUP.tmp.$$"; return 1; }
-
-  # 2) 运行配置:直接用模板的 user_rules 段整体替换
-  if [ -s "$CONFIG" ]; then
-    awk -v tpl="$template" '
-      BEGIN {
-        while ((getline line < tpl) > 0) {
-          if (line ~ /^user_rules:/) { intra = 1; continue }
-          if (intra && line ~ /^[a-zA-Z_]+:/) intra = 0
-          if (intra) { n++; block[n] = line }
-        }
-      }
-      /^user_rules:/ {
-        print "user_rules:"
-        for (i = 1; i <= n; i++) print block[i]
-        inserted = 1
-        skip = 1
-        next
-      }
-      skip == 1 && /^[a-zA-Z_]+:/ { skip = 0 }
-      skip == 1 { next }
-      { print }
-      END {
-        if (!inserted) {
-          print "user_rules:"
-          for (i = 1; i <= n; i++) print block[i]
-        }
-      }
-    ' "$CONFIG" > "$CONFIG.rules-sync.$$" 2>/dev/null || { rm -f "$CONFIG.rules-sync.$$"; return 1; }
-    chmod 600 "$CONFIG.rules-sync.$$" 2>/dev/null || :
-    mv "$CONFIG.rules-sync.$$" "$CONFIG" || { rm -f "$CONFIG.rules-sync.$$"; return 1; }
-  fi
-  # 安装时清空版本标记,强制下次启动再复制一次,避免运行中的 AGH 把文件回写覆盖。
-  state_set rules_version ''
-  return 0
-}
-
-sync_rules_on_update() {
-  local version
-  version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n 1)
-  [ -n "$version" ] || return 0
-  [ "$(state_get rules_version)" = "$version" ] && return 0
-  if copy_template_rules; then
-    state_set rules_version "$version"
-    log "module rules synced for version $version"
-  fi
-  return 0
-}
-
-# ==============================================================================
-# 网络故障保护
-# ==============================================================================
-# 当 Android 系统报告网络未验证（无互联网）时，自动停止过滤并恢复系统网络
-# 触发条件：
-#   - Wi-Fi 或移动网络已连接
-#   - 系统网络没有 VALIDATED 状态
-#   - 同一网络持续异常约 10 秒
-#   - 不是认证门户（CAPTIVE_PORTAL）
-#   - 不是部分连接（PARTIAL_CONNECTIVITY）
-# ==============================================================================
-
-# ------------------------------------------------------------------------------
-# capture_network_failsafe_state - 捕获网络故障现场快照
-# 功能：收集全面的网络状态信息，用于问题诊断
-# 保存内容：
-#   - 系统连接状态（dumpsys connectivity）
-#   - DNS 解析器状态（dumpsys netd）
-#   - 路由表（ip route）
-#   - 网络接口（ip addr）
-#   - iptables 规则
-#   - 系统 DNS/代理设置
-#   - 进程列表
-#   - 模块状态和日志
-# ------------------------------------------------------------------------------
-capture_network_failsafe_state() {
-  local target=$DATA_DIR/logs/network-failsafe-state.log
-  local temp=$target.tmp.$$
-  mkdir -p "$DATA_DIR/logs" || return 1
-  {
-    echo "===== AdGuard Home network failsafe snapshot ====="
-    echo "timestamp=$(portable_date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null)"
-    echo "boot_id=$(current_boot_id)"
-    echo "uid=$(id 2>/dev/null)"
-    echo "===== connectivity ====="
-    dumpsys connectivity 2>&1 || true
-    echo "===== netd / dns resolver ====="
-    dumpsys netd 2>&1 || true
-    echo "===== route ====="
-    ip route 2>&1 || true
-    ip -6 route 2>&1 || true
-    echo "===== interfaces ====="
-    ip addr 2>&1 || true
-    echo "===== firewall ====="
-    "$IPTABLES" -S 2>&1 || true
-    "$IP6TABLES" -S 2>&1 || true
-    echo "===== system network settings ====="
-    settings get global private_dns_mode 2>&1 || true
-    settings get global private_dns_specifier 2>&1 || true
-    settings get global http_proxy 2>&1 || true
-    settings get global global_http_proxy_host 2>&1 || true
-    settings get global global_http_proxy_port 2>&1 || true
-    echo "===== processes ====="
-    ps -A 2>&1 || true
-    echo "===== module control status ====="
-    "$0" status 2>&1 || true
-    "$PROXY_CTL" status 2>&1 || true
-    echo "===== runtime state ($STATE_FILE) ====="
-    if [ -f "$STATE_FILE" ]; then cat "$STATE_FILE" 2>&1; else echo "<missing>"; fi
-    echo "===== recent module logs ====="
-    for file in "$DATA_DIR/logs"/*.log; do
-      [ "$file" = "$target" ] && continue
-      [ -f "$file" ] || continue
-      echo "--- $file"
-      tail -n 200 "$file" 2>&1 || true
-    done
-  } > "$temp" 2>&1 || { rm -f "$temp"; return 1; }
-  chmod 600 "$temp" 2>/dev/null || :
-  mv "$temp" "$target"
-}
-
-# ------------------------------------------------------------------------------
-# network_failsafe - 执行网络故障保护
-# 功能：当检测到网络异常时，停止过滤并恢复系统网络
-# 流程：
-#   1. 捕获网络状态快照（用于诊断）
-#   2. 停止 AdGuard Home 服务
-#   3. 恢复系统 DNS 设置
-#   4. 移除 iptables 规则
-#   5. 创建告警文件通知用户
-# ------------------------------------------------------------------------------
-network_failsafe() {
-  capture_network_failsafe_state || log "failed to capture complete network failsafe snapshot"
-  if stop; then
-    # 记录告警标记(内容固定,统一写进运行时状态文件)
-    state_set network_alert active || return 1
-    log "Android reported an unvalidated connected network; filtering was stopped and system networking restored"
-    echo network-failsafe-active
+refresh_factory_rules() {
+  local version temp=$FACTORY_RULES_BACKUP.tmp.$$
+  version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" | head -n 1)
+  [ -n "$version" ] || return 1
+  if [ -s "$FACTORY_RULES_BACKUP" ] && [ "$(state_get rules_version)" = "$version" ]; then
     return 0
   fi
-  log "network failsafe could not stop filtering because system DNS restoration failed"
-  echo network-failsafe-restore-failed
-  return 1
-}
-
-# ------------------------------------------------------------------------------
-# network_alert - 获取网络告警信息
-# 功能：返回告警文件内容，供管理器 App 显示
-# ------------------------------------------------------------------------------
-network_alert() {
-  [ "$(state_get network_alert)" = "active" ] || return 0
-  echo "当前网络状态异常，可能是我们的过滤问题，我们已经先行退出了。"
-  echo "问题反馈请在管理器关于页面加入交流群联系开发者。"
-}
-
-# ------------------------------------------------------------------------------
-# network_alert_ack - 确认网络告警
-# 功能：删除告警文件，表示用户已知晓
-# ------------------------------------------------------------------------------
-network_alert_ack() {
-  state_set network_alert ''
-  echo network-alert-acknowledged
-}
-
-# ==============================================================================
-# 网络状态检测函数
-# ==============================================================================
-# 用于检测 Android 设备的网络连接状态
-# 通过解析 dumpsys connectivity 输出获取网络信息
-# ==============================================================================
-
-# ------------------------------------------------------------------------------
-# active_physical_network_state - 获取活动物理网络状态
-# 功能：检测当前活动的物理网络（非VPN）及其验证状态
-# 返回：<netid> <transport> <validated> <portal>
-#   - netid: 网络 ID
-#   - transport: wifi/cellular/ethernet
-#   - validated: 0/1 是否通过互联网验证
-#   - portal: 0/1 是否是认证门户
-# 用途：网络故障保护判断是否需要触发 failsafe
-# ------------------------------------------------------------------------------
-active_physical_network_state() {
-  local snapshot=/dev/.agh-network-watch.$$ netid flags transport validated portal
-  dumpsys connectivity > "$snapshot" 2>/dev/null || { rm -f "$snapshot"; return 1; }
-  netid=$(active_network_id "$snapshot")
-  case "$netid" in ''|*[!0-9]*) rm -f "$snapshot"; return 1 ;; esac
-  flags=$(active_network_block "$snapshot" "$netid" | awk '
-    {
-      upper = toupper($0)
-      if (upper ~ /NETWORKREQUEST[[:space:]]*\[/) next
-      transports = upper
-      if (sub(/^.*TRANSPORTS:[[:space:]]*/, "", transports)) {
-        sub(/[[:space:]]+CAPABILITIES:.*/, "", transports)
-        if (transports ~ /(^|[|,[:space:]])VPN($|[|,[:space:]])/) vpn=1
-        if (transports ~ /(^|[|,[:space:]])WIFI($|[|,[:space:]])/) wifi=1
-        if (transports ~ /(^|[|,[:space:]])CELLULAR($|[|,[:space:]])/) cellular=1
-        if (transports ~ /(^|[|,[:space:]])ETHERNET($|[|,[:space:]])/) ethernet=1
+  awk '
+    /^user_rules:/ { found = 1; next }
+    found && /^[^[:space:]#]/ { exit }
+    found && /^  - / {
+      sub(/^  - /, "")
+      if ($0 ~ /^\047.*\047$/) {
+        $0 = substr($0, 2, length($0) - 2)
+        gsub(/\047\047/, "\047")
       }
-      if (upper ~ /NI\{VPN([[:space:]]|\[|$)/ ||
-          upper ~ /TYPE:[[:space:]]*VPN/ ||
-          upper ~ /TRANSPORT_VPN/ ||
-          upper ~ /VPNTRANSPORTINFO/ ||
-          upper ~ /IS_VPN/) vpn=1
-      if (upper ~ /CAPABILITIES:[^]]*[&[:space:]]INTERNET([&[:space:]]|$)/) internet=1
-      if (upper ~ /IS_VALIDATED|&VALIDATED([&[:space:]]|$)/) validated=1
-      if (upper ~ /IS_CAPTIVE_PORTAL|CAPTIVE_PORTAL|PARTIAL_CONNECTIVITY/) portal=1
+      print
     }
-    END {
-      if (vpn || !internet) exit
-      if (wifi) transport="wifi"
-      else if (cellular) transport="cellular"
-      else if (ethernet) transport="ethernet"
-      if (transport != "") print transport, validated + 0, portal + 0
-    }
-  ')
-  rm -f "$snapshot"
-  [ -n "$flags" ] || return 1
-  set -- $flags
-  transport=$1 validated=$2 portal=$3
-  echo "$netid $transport $validated $portal"
-}
-
-# ------------------------------------------------------------------------------
-# cellular_signal_level - 读取当前 SIM 的信号等级
-# 返回：0 = 无信号或读取失败，1..4 = 有信号，越大越强，255 = 未知
-# 实现：解析 dumpsys telephony.registry，匹配 SignalStrength / Lte / getLevel。
-# 注意：双卡设备只取当前活跃数据卡，不影响 Wi-Fi / 以太网场景。
-# ------------------------------------------------------------------------------
-cellular_signal_level() {
-  local snapshot=${1:-/dev/.agh-signal-read.$$}
-  local level line
-  dumpsys telephony.registry > "$snapshot" 2>/dev/null || { rm -f "$snapshot"; return 0; }
-  # 不同 OEM 行尾格式不一致,直接抓 "getLevel=" / "level=" 后的整数。
-  # BusyBox awk 不支持 match(str, regex, array),故用 split + 手工比对。
-  level=255
-  while IFS= read -r line; do
-    case "$line" in
-      *getLevel=*|*level=*|*Lte*Rsrp=*)
-        level=$(printf '%s' "$line" | tr ';,(){}' '\n' | sed -n 's/^[[:space:]]*\(getLevel\|level\|mLevel\)=\([0-9][0-9]*\).*/\2/p' | sed -n '1p')
-        case "$level" in ''|*[!0-9]*) level=255 ;; esac
-        ;;
-    esac
-  done < "$snapshot"
-  rm -f "$snapshot"
-  echo "$level"
-}
-
-# ------------------------------------------------------------------------------
-# ipv4_reachable - 不依赖 DNS 直接 ping 公网 IP，验证 IP 层连通性
-# 用于区分"网络层断网"与"DNS 解析失败"：若 1.1.1.1 都不通，
-# 那显然是运营商 / 信号问题，不应触发本模块的 failsafe。
-# ------------------------------------------------------------------------------
-ipv4_reachable() {
-  local host=${1:-1.1.1.1}
-  local first
-  if command -v timeout >/dev/null 2>&1; then
-    first=$(timeout 4 ping -c 1 -W 2 -q "$host" 2>&1 | sed -n '1p')
-  else
-    first=$(ping -c 1 -W 2 -q "$host" 2>&1 | sed -n '1p')
-  fi
-  case "$first" in
-    "PING "*"("*")"*) return 0 ;;
-  esac
-  return 1
-}
-
-# ------------------------------------------------------------------------------
-# ipv6_reachable - 检测当前是否有可用的 IPv6 出口
-# 用于诊断双栈下 IPv6-only 故障：若 IPv4 仍可达但 IPv6 不可达，
-# 不应将整网不可用归因于本模块。
-# ------------------------------------------------------------------------------
-ipv6_reachable() {
-  local first
-  if command -v timeout >/dev/null 2>&1; then
-    first=$(timeout 4 ping6 -c 1 -W 2 -q 2606:4700:4700::1111 2>&1 | sed -n '1p')
-  else
-    first=$(ping6 -c 1 -W 2 -q 2606:4700:4700::1111 2>&1 | sed -n '1p')
-  fi
-  case "$first" in
-    "PING "*"("*")"*) return 0 ;;
-  esac
-  return 1
-}
-
-# ------------------------------------------------------------------------------
-# network_diagnose - 在考虑 failsafe 前给出一份诊断结论。
-# 仅打印诊断，不修改状态；network_watch 根据返回的"skip_reason"决定是否跳过。
-# 返回："ok" / "no-signal" / "no-ipv4" / "ipv6-only-loss" / "needs-failsafe"
-# ------------------------------------------------------------------------------
-network_diagnose() {
-  local transport=$1 netid=$2 validated=$3 reason
-  reason=needs-failsafe
-  if [ "$transport" = "cellular" ]; then
-    local signal
-    signal=$(cellular_signal_level)
-    case "$signal" in
-      0)
-        log "network diagnostic netId=$netid transport=$transport signal=0/255: skipping failsafe because cellular modem reports no signal"
-        reason=no-signal
-        ;;
-    esac
-  fi
-  if [ "$reason" = needs-failsafe ]; then
-    if ipv4_reachable; then
-      log "network diagnostic netId=$netid transport=$transport: IPv4 IP-level reachability is intact despite Android unvalidated flag; treating as network-side false positive"
-      reason=no-ipv4
-    elif ipv6_reachable; then
-      log "network diagnostic netId=$netid transport=$transport: IPv6 reachable but IPv4 dead; this is a single-stack outage, not a module fault"
-      reason=ipv6-only-loss
-    fi
-  fi
-  printf '%s\n' "$reason"
-}
-
-# ------------------------------------------------------------------------------
-# network_watch - 网络监控主循环（由 aghbridge 启动的独立进程）
-# 功能：每 5 秒检查一次网络状态，当检测到网络异常时触发故障保护
-#
-# 故障保护触发条件（全部满足）：
-#   1. Wi-Fi 或移动网络已连接
-#   2. 系统网络没有 VALIDATED 状态
-#   3. 同一网络持续异常约 10 秒
-#   4. 不是认证门户（CAPTIVE_PORTAL）
-#   5. 不是部分连接（PARTIAL_CONNECTIVITY）
-#   6. (新增) 蜂窝无信号、IP 层完全不可达、单栈 IPv6-only 故障都不算本模块的锅
-#
-# 触发后：
-#   1. 生成网络状态快照
-#   2. 停止过滤服务
-#   3. 恢复系统 DNS
-#   4. 通知管理器 App
-# ------------------------------------------------------------------------------
-network_watch() {
-  local state netid transport validated portal now failure_id= failure_since=0 elapsed
-  local skip_reason
-  trap 'exit 0' HUP INT TERM
-  while :; do
-    if [ -n "$(state_get disabled_boot_id)" ] || ! is_running; then
-      failure_id= failure_since=0
-    else
-      state=$(active_physical_network_state) || state=
-      if [ -z "$state" ]; then
-        failure_id= failure_since=0
-      else
-        set -- $state
-        netid=$1 transport=$2 validated=$3 portal=$4
-        if [ "$validated" = 1 ] || [ "$portal" = 1 ]; then
-          [ "$portal" = 1 ] && log "skipping network failsafe for captive portal or partial-connectivity network netId=$netid"
-          failure_id= failure_since=0
-        else
-          now=$(portable_date +%s)
-          case "$now" in ''|*[!0-9]*) now=0 ;; esac
-          if [ "$failure_id" != "$netid" ] || [ "$failure_since" -le 0 ]; then
-            failure_id=$netid
-            failure_since=$now
-          fi
-          elapsed=$((now - failure_since))
-          log "unvalidated $transport network netId=$netid duration=${elapsed}s/10s"
-          if [ "$elapsed" -ge 10 ]; then
-            skip_reason=$(network_diagnose "$transport" "$netid" "$validated")
-            if [ "$skip_reason" != "needs-failsafe" ]; then
-              log "skipping failsafe for netId=$netid: diagnosis=$skip_reason"
-              # 诊断证据已表明不是本模块的锅,清除计时器但保留下一次 5 秒周期的探测。
-              failure_id= failure_since=0
-            else
-              if network_failsafe; then
-                am start -W -a android.intent.action.VIEW -n com.adguardhome.android/.ManagerActivity \
-                  --ez network_failsafe true >/dev/null 2>&1 || log "Android blocked the network alert activity launch"
-              fi
-              failure_id= failure_since=0
-            fi
-          fi
-        fi
-      fi
-    fi
-    portable_sleep 5
-  done
+  ' "$TEMPLATE_CONFIG" > "$temp" &&
+    [ -s "$temp" ] && chmod 600 "$temp" &&
+    mv -f "$temp" "$FACTORY_RULES_BACKUP" || { rm -f "$temp"; return 1; }
+  state_set rules_version "$version"
 }
 
 # Android keeps DNS servers per network in netd.  iptables cannot see IPv6
@@ -725,14 +270,45 @@ resolver_helper() {
   return 0
 }
 
+# A native runtime crash can happen before Java main(). Quarantine only the
+# failing helper for this boot. Ordinary network changes do not trip this guard.
+resolver_quarantined() {
+  [ -s "$DATA_DIR/work/resolver.crash" ] &&
+    [ "$(cat "$DATA_DIR/work/resolver.crash")" = "$(current_boot_id)" ]
+}
+
 resolver_call() {
-  local netid=$1
+  local netid=$1 helper=$MODDIR/system/etc/agh-resolver.jar rc trace
   shift
   [ -n "$netid" ] && [ "$#" -gt 0 ] || return 1
-  resolver_helper || return 1
-  mkdir -p "${RESOLVER_LOG%/*}" 2>/dev/null
-  CLASSPATH="$DNS_HELPER_APK" "$APP_PROCESS" /system/bin \
-    com.adguardhome.android.DnsSetter "$netid" "$@" >> "$RESOLVER_LOG" 2>&1
+  resolver_quarantined && return 139
+  if [ -r "$helper" ]; then
+    APP_PROCESS=/system/bin/app_process64
+    [ -x "$APP_PROCESS" ] || APP_PROCESS=/system/bin/app_process
+  else
+    resolver_helper || return 1
+    helper=$DNS_HELPER_APK
+  fi
+  mkdir -p "${RESOLVER_LOG%/*}" "$DATA_DIR/work" || return 1
+  trace=$DATA_DIR/work/resolver-call.$$
+  ( CLASSPATH="$helper" "$APP_PROCESS" /system/bin com.adguardhome.android.DnsSetter "$netid" "$@" ) > "$trace" 2>&1
+  rc=$?
+  {
+    echo "$(portable_date '+%Y-%m-%d %H:%M:%S') netid=$netid exit=$rc"
+    cat "$trace"
+  } >> "$RESOLVER_LOG"
+  RESOLVER_BEFORE_WRITE=0
+  if [ -r "$trace" ] && ! grep -q 'dnssetter: applying configuration' "$trace"; then
+    RESOLVER_BEFORE_WRITE=1
+  fi
+  rm -f "$trace"
+  case "$rc" in
+    134|135|139)
+      current_boot_id > "$DATA_DIR/work/resolver.crash"
+      log "resolver helper crashed (exit=$rc); suspended this boot, keeping firewall rules"
+      ;;
+  esac
+  return "$rc"
 }
 
 connectivity_snapshot() {
@@ -911,15 +487,54 @@ iptables_fallback_clear() {
   state_set iptables_fallback_started ''
 }
 
+# 1.2.9-beta2: resolver_blocked 的值从 "boot_id|netid" 升级为
+# "boot_id|netid|uptime_seconds"。带时间戳后,一次失败的验证只压制
+# RESOLVER_BLOCKED_TTL 秒,到期自动清标记并允许重试;旧版无时间戳的
+# 遗留值一律按已过期处理,避免刷包后把老状态带到新版本里继续锁死。
 resolver_blocked_for() {
-  local entry
+  local want=$1 entry boot netid marked extra now age
   entry=$(state_get resolver_blocked)
   [ -n "$entry" ] || return 1
-  [ "$entry" = "$(current_boot_id)|$1" ]
+  IFS='|' read -r boot netid marked extra <<EOF
+$entry
+EOF
+  [ -n "$boot" ] && [ -n "$netid" ] || {
+    state_set resolver_blocked ''
+    return 1
+  }
+  if [ "$boot" != "$(current_boot_id)" ] || [ "$netid" != "$want" ] || [ -n "$extra" ]; then
+    state_set resolver_blocked ''
+    iptables_fallback_clear
+    log "discarded stale resolver_blocked entry for netid=$want; takeover may retry"
+    return 1
+  fi
+  case "$marked" in
+    ''|*[!0-9]*)
+      state_set resolver_blocked ''
+      iptables_fallback_clear
+      log "discarded legacy resolver_blocked entry without a retry timestamp for netid=$want; takeover may retry"
+      return 1
+      ;;
+  esac
+  if ! now=$(boot_seconds); then
+    # 拿不到时钟时宁可放行重试,也不要把"无法计时"变成又一次永久锁死。
+    state_set resolver_blocked ''
+    iptables_fallback_clear
+    log "resolver_blocked clock unavailable for netid=$want; clearing the marker so takeover can retry"
+    return 1
+  fi
+  age=$((now - marked))
+  if [ "$age" -lt 0 ] || [ "$age" -ge "$RESOLVER_BLOCKED_TTL" ]; then
+    state_set resolver_blocked ''
+    iptables_fallback_clear
+    log "resolver_blocked for netid=$want expired (age=${age}s, ttl=${RESOLVER_BLOCKED_TTL}s); retrying takeover"
+    return 1
+  fi
+  return 0
 }
 
 resolver_mark_blocked() {
-  state_set resolver_blocked "$(current_boot_id)|$1"
+  state_set resolver_blocked "$(current_boot_id)|$1|$(boot_seconds)"
 }
 
 resolver_snapshot() {
@@ -959,8 +574,8 @@ resolver_health_recent() {
   [ "$(state_get resolver_health_boot_id)" = "$(current_boot_id)" ] || return 1
   [ "$(state_get resolver_health_netid)" = "$netid" ] || return 1
   checked=$(state_get resolver_health_checked_at)
-  now=$(portable_date +%s 2>/dev/null)
-  [ -n "$checked" ] && [ -n "$now" ] || return 1
+  now=$(boot_seconds) || return 1
+  [ -n "$checked" ] || return 1
   case "$checked:$now" in *[!0-9:]*) return 1 ;; esac
   age=$((now - checked))
   [ "$age" -ge 0 ] && [ "$age" -lt 300 ]
@@ -969,7 +584,7 @@ resolver_health_recent() {
 resolver_mark_healthy() {
   state_set resolver_health_boot_id "$(current_boot_id)"
   state_set resolver_health_netid "$1"
-  state_set resolver_health_checked_at "$(portable_date +%s 2>/dev/null)"
+  state_set resolver_health_checked_at "$(boot_seconds)"
 }
 
 local_dns_ready() {
@@ -1011,19 +626,69 @@ dns_probe_blocked() {
   return 0
 }
 
+# ------------------------------------------------------------------------------
+# dns_redirect_installed - 检查 OUTPUT 的 DNS 重定向链是否仍然生效。
+# 只要这条规则在,无论 Android DNSResolver 指向 127.0.0.1 还是运营商 DNS,
+# 本机发出的 53 端口查询都会被送进 AdGuard Home(5353)。iptables 才是
+# 真正的过滤路径,DNSResolver 覆盖只是附加的一条捷径。
+# ------------------------------------------------------------------------------
+dns_redirect_complete() {
+  local proto
+  [ -n "$IPTABLES" ] || return 1
+  for proto in udp tcp; do
+    "$IPTABLES" -w 2 -t nat -C OUTPUT -p "$proto" -m "$proto" --dport 53 -j AGH_DNS >/dev/null 2>&1 || return 1
+    "$IPTABLES" -w 2 -t nat -C AGH_DNS -p "$proto" -m "$proto" --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 || return 1
+  done
+  return 0
+}
+
+dns_redirect_installed() {
+  [ -n "$IPTABLES" ] || return 1
+  "$IPTABLES" -w 2 -t nat -C OUTPUT -p udp -m udp --dport 53 -j AGH_DNS >/dev/null 2>&1
+}
+
+# ------------------------------------------------------------------------------
+# takeover_path_healthy - 判断 DNS 接管路径是否健康(1.2.9-beta2 修正)。
+#
+# 旧实现以 ping example.com / www.iana.org 能否解析来判定"接管是否破坏了
+# 系统 DNS"。但这两个域名要经过 AdGuard Home 的上游才能解析:当所有加密
+# 上游都超时(例如运营商阻断 IP 字面量 DoH),ping 只会返回 "unknown host",
+# 而回环监听器与 DNSResolver 覆盖其实都完好。模块据此误判接管失败,回滚到
+# iptables-only 并写入 resolver_blocked,把一次外部环境故障放大成整轮开机
+# 都无法恢复的锁死。
+#
+# 现在的判据:
+#   1. 回环监听器必须在(接管目标存在);
+#   2. 公网域名解析成功 -> 一定健康;
+#   3. 解析失败但 iptables 重定向仍在 -> 归因于上游不可达,保持接管;
+#   4. 解析失败且重定向也丢了 -> 才是真正的接管损坏,交给调用方回滚。
+# 上游可用性属于 AdGuard Home 自己的职责(fallback_dns / load_balance /
+# upstream_timeout),不应拆掉一条完好的本地路径。
+# ------------------------------------------------------------------------------
+takeover_path_healthy() {
+  local_dns_ready || {
+    log "loopback DNS listener disappeared; treating the resolver takeover as broken"
+    return 1
+  }
+  if dns_probe_host example.com && dns_probe_host www.iana.org; then
+    return 0
+  fi
+  if dns_redirect_installed; then
+    log "public-name resolution failed but the iptables DNS redirect is still installed; attributing it to upstream reachability, not to the takeover"
+    return 0
+  fi
+  log "public-name resolution failed and the iptables DNS redirect is missing; treating the resolver takeover as broken"
+  return 1
+}
+
 resolver_filtering_healthy() {
-  # Resolver health is independent from filtering protection.  In particular,
-  # a timed protection pause intentionally resolves ad hosts and must not be
-  # interpreted as takeover loss.
-  dns_probe_host example.com &&
-    dns_probe_host www.iana.org
+  # 与 takeover_path_healthy 共用判据:一次上游超时不能再被当成"接管丢失"
+  # 而在每轮同步里反复重新写入 127.0.0.1。
+  takeover_path_healthy
 }
 
 system_dns_probe() {
-  # Keep this probe about resolver availability only.  Filtering can be
-  # intentionally disabled or paused while the local DNS path remains valid.
-  dns_probe_host example.com &&
-    dns_probe_host www.iana.org
+  takeover_path_healthy
 }
 
 # ==============================================================================
@@ -1063,19 +728,16 @@ resolver_restore() {
       attempt=1
       while [ "$attempt" -le 3 ]; do
         if resolver_call "$saved_netid" $saved_servers; then ok=1; break; fi
+        resolver_quarantined && break
         portable_sleep 1
         attempt=$((attempt + 1))
       done
     fi
 
-    # 2) 网络已切换:把原 DNS 应用到当前 netid
-    if [ "$ok" -eq 0 ] && [ -n "$current_netid" ] && [ "$current_netid" != "$saved_netid" ] && [ -n "$saved_servers" ]; then
-      attempt=1
-      while [ "$attempt" -le 3 ]; do
-        if resolver_call "$current_netid" $saved_servers; then ok=1; break; fi
-        portable_sleep 1
-        attempt=$((attempt + 1))
-      done
+    # Only restore the network we modified. A previous router is not the new network's DNS.
+    if [ "$ok" -eq 0 ] && [ -n "$current_netid" ] && [ -n "$saved_netid" ] && [ "$current_netid" != "$saved_netid" ]; then
+      log "resolver $saved_netid unavailable; leaving current network $current_netid unchanged"
+      return 1
     fi
 
     # 3) 清除 netd DNS 覆盖,回退到运营商/DHCP DNS(不依赖 Java 辅助器)
@@ -1165,7 +827,7 @@ network_is_wifi() {
 # ------------------------------------------------------------------------------
 resolver_takeover() {
   local snapshot=${AGH_CONNECTIVITY_TEMP:-/dev/.agh-connectivity.$$}
-  local netid saved boot saved_boot
+  local netid saved boot saved_boot fresh=0
   connectivity_snapshot "$snapshot" || {
     rm -f "$snapshot"
     return 2
@@ -1179,9 +841,22 @@ resolver_takeover() {
     log "local DNS is not listening; resolver takeover skipped"
     return 1
   }
+  if resolver_quarantined; then
+    rm -f "$snapshot"
+    app_clear || return 1
+    if dns_redirect_complete; then
+      if [ "$(state_get iptables_fallback_netid)" != "$netid" ]; then
+        state_set iptables_fallback_netid "$netid"
+        state_set iptables_fallback_started "$(portable_date '+%Y-%m-%d %H:%M:%S')"
+        log "using iptables fallback after resolver crash for netid=$netid"
+      fi
+      return 0
+    fi
+    iptables_fallback_active && iptables_fallback_clear
+    return 1
+  fi
   if resolver_blocked_for "$netid"; then
     rm -f "$snapshot"
-    log "resolver takeover skipped after a failed verification for netid=$netid"
     return 2
   fi
   if resolver_state_exists; then
@@ -1201,7 +876,15 @@ resolver_takeover() {
       log "discarded resolver state for inactive netid=$saved"
       resolver_clear_state
     }
-  elif resolver_state_exists; then
+  fi
+  if [ -s "$APP_LIST" ] || [ -f "$APP_MARK" ]; then
+    if app_route "$snapshot" "$netid"; then
+      rm -f "$snapshot"
+      return 0
+    fi
+    app_clear || { rm -f "$snapshot"; return 1; }
+  fi
+  if resolver_state_exists; then
     # LinkProperties intentionally continues to show DHCP DNS even after an
     # IDnsResolver override.  Older builds mistook that for takeover loss and
     # restored the router DNS on every sync, creating a recurring leak window.
@@ -1220,6 +903,7 @@ resolver_takeover() {
     log "system resolver filtering path was lost; reasserting localhost for netid=$netid"
   fi
   if ! resolver_state_exists; then
+    fresh=1
     resolver_snapshot "$snapshot" "$netid" || {
       rm -f "$snapshot"
       return 1
@@ -1238,8 +922,14 @@ resolver_takeover() {
     resolver_restore >/dev/null 2>&1 || :
     return 1
   fi
+  RESOLVER_BEFORE_WRITE=0
   if ! resolver_call "$netid" 127.0.0.1; then
     log "DNSResolver takeover failed for netid=$netid"
+    if resolver_quarantined && [ "$fresh" = 1 ] && [ "$RESOLVER_BEFORE_WRITE" = 1 ]; then
+      resolver_clear_state
+      log "helper exited before DNS write; original resolver remains untouched"
+      return 1
+    fi
     if resolver_restore; then
       resolver_mark_blocked "$netid"
     fi
@@ -1308,17 +998,17 @@ start_app_cleaner() {
   case "$pid" in
     ''|*[!0-9]*|0) ;;
     *)
-      if kill -0 "$pid" 2>/dev/null; then
+      if agh_pid_matches "$pid" aghappclean; then
         kill -USR1 "$pid" 2>/dev/null
         return 0
       fi
       ;;
   esac
-  "$APP_CLEANER" >> "$DATA_DIR/logs/appclean.log" 2>&1 &
+  "$APP_CLEANER" 9>&- 8>&- >> "$DATA_DIR/logs/appclean.log" 2>&1 &
 }
 
 stop_app_cleaner() {
-  [ -x "$APP_CLEANER" ] || return 0
+  [ -x "$APP_CLEANER" ] || return 1
   "$APP_CLEANER" --stop >/dev/null 2>&1
 }
 
@@ -1533,8 +1223,11 @@ remove_ipv6_fallback() {
   [ -n "$tool" ] || return 0
   table_available "$tool" filter || return 0
   delete_output_jump "$tool" filter AGH_DNS6_BLOCK
-  "$tool" -w 2 -t filter -F AGH_DNS6_BLOCK 2>/dev/null
-  "$tool" -w 2 -t filter -X AGH_DNS6_BLOCK 2>/dev/null
+  "$tool" -w 2 -t filter -F AGH_DNS6_BLOCK 2>/dev/null || :
+  "$tool" -w 2 -t filter -X AGH_DNS6_BLOCK 2>/dev/null && return 0
+  # An absent chain is already clean, not a failed synchronization.
+  if "$tool" -w 2 -t filter -S AGH_DNS6_BLOCK >/dev/null 2>&1; then return 1; fi
+  return 0
 }
 
 ipv6_fallback_installed() {
@@ -1590,46 +1283,21 @@ setup_ipv6_fallback() {
 }
 
 sync_ipv6_dns_fallback() {
-  local bypass6
-  bypass6=$(dns_bypass_addrs | grep ':')
   if table_available "$IP6TABLES" nat; then
     remove_ipv6_fallback "$IP6TABLES"
     return 0
   fi
   if network_has_dual_stack_dns; then
     ipv6_fallback_installed "$IP6TABLES" && return 0
-    setup_ipv6_fallback "$IP6TABLES" ::1/128 2400:7fc0:849e:200::4 2404:c2c0:85d8:901::4 $bypass6
+    setup_ipv6_fallback "$IP6TABLES" ::1/128 2400:7fc0:849e:200::4 2404:c2c0:85d8:901::4
   else
     # IPv6-only networks must remain usable even when Resolver takeover is
     # unsupported.  The fallback is safe only when IPv4 DNS can be redirected.
-    remove_ipv6_fallback "$IP6TABLES"
+    if "$IP6TABLES" -w 2 -t filter -S AGH_DNS6_BLOCK >/dev/null 2>&1; then
+      remove_ipv6_fallback "$IP6TABLES" || return 1
+    fi
+    return 0
   fi
-}
-
-# ------------------------------------------------------------------------------
-# dns_bypass_addrs - 从运行配置的 dns 段解析上游/bootstrap 的 IP 字面量。
-# 这些地址必须放行,否则用户把上游改成普通 DNS IP(如 223.5.5.5)后,
-# AGH 自己的上游查询会被 iptables 重定向回自己,形成死循环并疯狂累加查询数。
-# ------------------------------------------------------------------------------
-dns_bypass_addrs() {
-  [ -s "$CONFIG" ] || return 0
-  awk '
-    /^[a-zA-Z_]+:/ { section = ($0 ~ /^dns:/) ? "dns" : "" }
-    section == "dns" {
-      line = $0
-      gsub(/[^0-9a-fA-F:.]+/, " ", line)
-      n = split(line, a, /[[:space:]]+/)
-      for (i = 1; i <= n; i++) {
-        tok = a[i]
-        if (tok ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) sub(/:[0-9]+$/, "", tok)
-        if (tok ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
-          if (tok != "127.0.0.1" && tok != "127.0.0.0" && tok != "0.0.0.0" && !seen[tok]++) print tok
-        } else if (tok ~ /^[0-9a-fA-F:]+:[0-9a-fA-F:]+$/) {
-          if (tok != "::1" && tok != "::" && !seen[tok]++) print tok
-        }
-      }
-    }
-  ' "$CONFIG" 2>/dev/null
 }
 
 # ------------------------------------------------------------------------------
@@ -1646,19 +1314,15 @@ install_rules() {
   # Always begin from a known fail-open state.  In particular, never leave a
   # partial jump behind when one of the device's iptables backends rejects it.
   remove_iptables_rules
-  # 上游/bootstrap IP 必须放行,否则 AGH 的上游查询会被重定向回自己形成循环。
-  local bypass4 bypass6
-  bypass4=$(dns_bypass_addrs | grep -v ':')
-  bypass6=$(dns_bypass_addrs | grep ':')
   # IDnsResolver sends takeover traffic to 127.0.0.1:53.  Do not exempt the
   # loopback destination: AdGuard Home listens on 5353 and needs this redirect.
-  setup_chain "$IPTABLES" AGH_DNS 180.184.1.1 180.184.2.2 $bypass4 || {
+  setup_chain "$IPTABLES" AGH_DNS 180.184.1.1 180.184.2.2 || {
     remove_iptables_rules
     return 1
   }
   if table_available "$IP6TABLES" nat; then
     remove_ipv6_fallback "$IP6TABLES"
-    setup_chain "$IP6TABLES" AGH_DNS6 2400:7fc0:849e:200::4 2404:c2c0:85d8:901::4 $bypass6 || {
+    setup_chain "$IP6TABLES" AGH_DNS6 2400:7fc0:849e:200::4 2404:c2c0:85d8:901::4 || {
       remove_iptables_rules
       return 1
     }
@@ -1683,6 +1347,7 @@ install_rules() {
 # 用途：服务停止、卸载时调用
 # ------------------------------------------------------------------------------
 remove_iptables_rules() {
+  if [ -f "$APP_MARK" ]; then state_set resolver_active 0; rm -f "$APP_MARK"; fi
   remove_chain "$IPTABLES" nat AGH_DNS
   if table_available "$IPTABLES" nat; then
     remove_legacy_redirects "$IPTABLES"
@@ -1713,67 +1378,73 @@ has_current_launch_environment() {
   [ "$(state_get ssl_cert_file)" = "$CA_BUNDLE" ]
 }
 
-ensure_default_dns_filter() {
-  local default_url=https://filters.adtidy.org/android/filters/15_optimized.txt
-  local temp=$CONFIG.default-filter.$$
-  [ -s "$CONFIG" ] || return 2
-  grep -Fq "$default_url" "$CONFIG" && return 1
-  awk -v url="$default_url" '
-    /^whitelist_filters:/ && !inserted {
-      print "  - enabled: true"
-      print "    url: " url
-      print "    name: AdGuard DNS Filter"
-      print "    id: 1735560834"
-      inserted = 1
-    }
-    { print }
-    END { if (!inserted) exit 1 }
-  ' "$CONFIG" > "$temp" || {
-    rm -f "$temp"
-    return 2
-  }
-  [ -e "$CONFIG.bak" ] || cp "$CONFIG" "$CONFIG.bak"
-  mv "$temp" "$CONFIG"
-  chmod 600 "$CONFIG"
-  log "added the default AdGuard DNS Filter to the existing configuration"
-  return 0
+# Apply the release delta just once. Never replace user choices on later starts.
+refresh_defaults_20261214() {
+  local candidate=$CONFIG.defaults.$$ backup=$CONFIG.beta7.bak
+  local script=$MODDIR/system/etc/agh-defaults-20261214.awk check changed=1
+  [ "$(state_get defaults_20261214)" != 1 ] || return 1
+  [ -s "$script" ] && [ -s "$CONFIG" ] || return 2
+  (umask 077; awk -f "$script" "$CONFIG" "$CONFIG" > "$candidate") ||
+    { rm -f "$candidate"; return 2; }
+  if ! cmp -s "$candidate" "$CONFIG"; then
+    check=$(mktemp -d "$DATA_DIR/work/check-defaults.XXXXXX") || { rm -f "$candidate"; return 2; }
+    if ! cp "$candidate" "$check/config.yaml" ||
+       ! "$AGH_BIN" --no-check-update --check-config -c "$check/config.yaml" -w "$check" >> "$LOG_FILE" 2>&1; then
+      rm -rf "$check"; rm -f "$candidate"
+      log "defaults validation failed; preserved previous configuration"
+      return 2
+    fi
+    rm -rf "$check"
+    if [ ! -e "$backup" ]; then
+      (umask 077; cp "$CONFIG" "$backup.tmp.$$" && mv "$backup.tmp.$$" "$backup") ||
+        { rm -f "$candidate" "$backup.tmp.$$"; return 2; }
+    fi
+    chmod 600 "$candidate" && mv -f "$candidate" "$CONFIG" || { rm -f "$candidate"; return 2; }
+    log "applied 20261214 DoH defaults"
+    changed=0
+  else
+    rm -f "$candidate"
+  fi
+  state_set defaults_20261214 1 || log "could not record defaults migration"
+  return "$changed"
 }
 
-ensure_direct_dns_rules() {
-  local rule temp changed=1
-  [ -s "$CONFIG" ] || return 2
-  while IFS= read -r rule; do
-    [ -n "$rule" ] || continue
-    grep -Fqx "  - '$rule'" "$CONFIG" && continue
-    temp=$CONFIG.direct-dns.$$
-    awk -v rule="$rule" '
-      { print }
-      /^user_rules:/ && !inserted {
-        print "  - \047" rule "\047"
-        inserted = 1
-      }
-      END { if (!inserted) exit 1 }
-    ' "$CONFIG" > "$temp" || { rm -f "$temp"; return 2; }
-    mv "$temp" "$CONFIG" || return 2
-    chmod 600 "$CONFIG"
-    changed=0
-  done <<'EOF'
-||dns.google^$important
-||cloudflare-dns.com^$important
-||security.cloudflare-dns.com^$important
-||family.cloudflare-dns.com^$important
-||one.one.one.one^$important
-||dns.quad9.net^$important
-||dns.adguard-dns.com^$important
-||dns-family.adguard.com^$important
-||dns-unfiltered.adguard.com^$important
-||doh.opendns.com^$important
-||doh.cleanbrowsing.org^$important
-||dns.alidns.com^$important
-@@||xn--4gqx1hgtfdmt.com^$important
-EOF
-  [ "$changed" -eq 0 ] && log "added required DNS compatibility rules"
-  return "$changed"
+config_schema() {
+  awk '
+    /^schema_version[[:space:]]*:/ {
+      sub(/^[^:]+:[[:space:]]*/, "")
+      sub(/[[:space:]]*#.*/, "")
+      sub(/[[:space:]]+$/, "")
+      if ($0 ~ /^(0|[1-9][0-9]*)$/ && length($0) <= 9) print
+      exit
+    }
+  ' "$1"
+}
+
+prepare_runtime_config() {
+  local current target backup temp=$CONFIG.prepare.$$
+  if [ ! -e "$CONFIG" ]; then
+    cp "$TEMPLATE_CONFIG" "$temp" && chmod 600 "$temp" &&
+      mv "$temp" "$CONFIG" || { rm -f "$temp"; echo config-initialization-failed; return 1; }
+  fi
+
+  current=$(config_schema "$CONFIG")
+  target=$(config_schema "$TEMPLATE_CONFIG")
+  if [ -z "$current" ] || [ -z "$target" ]; then
+    echo "failed: 配置文件缺少可识别的 schema_version"
+    return 1
+  fi
+  if [ "$current" -gt "$target" ]; then
+    echo "failed: 当前配置 schema $current 高于模块核心支持的 schema $target"
+    return 1
+  fi
+  if [ "$current" -lt "$target" ]; then
+    backup=$CONFIG.schema-$current.bak
+    if [ ! -e "$backup" ]; then
+      cp "$CONFIG" "$temp" && chmod 600 "$temp" &&
+        mv "$temp" "$backup" || { rm -f "$temp"; echo config-backup-failed; return 1; }
+    fi
+  fi
 }
 
 migrate_config() {
@@ -1805,12 +1476,6 @@ migrate_config() {
     awk '{ print; if ($0 == "    - 127.0.0.1") print "    - ::1" }' "$temp" > "$temp.ipv6" || return 2
     mv "$temp.ipv6" "$temp"
   fi
-  # 补充更通用的 bootstrap,并在 install_rules 里随配置动态放行,避免上游死循环。
-  for bootstrap in 223.5.5.5 119.29.29.29; do
-    grep -Fqx "    - $bootstrap" "$temp" && continue
-    awk -v ip="$bootstrap" '{ print; if ($0 == "  bootstrap_dns:") print "    - " ip }' "$temp" > "$temp.bootstrap" || return 2
-    mv "$temp.bootstrap" "$temp"
-  done
   if cmp -s "$CONFIG" "$temp"; then
     rm -f "$temp"
     changed=1
@@ -1821,8 +1486,7 @@ migrate_config() {
     log "configuration migration and built-in rule repair completed"
     changed=0
   fi
-  ensure_default_dns_filter && changed=0
-  ensure_direct_dns_rules && changed=0
+  refresh_defaults_20261214 && changed=0
   return "$changed"
 }
 
@@ -1920,6 +1584,12 @@ start() {
     echo "failed: 模块核心文件缺失或不可执行（$AGH_BIN）"
     return 1
   fi
+  local config_error
+  config_error=$(prepare_runtime_config) || {
+    log "$config_error"
+    echo "$config_error"
+    return 1
+  }
   state_set disabled_boot_id ''
   # Restore a resolver takeover left by a crash before changing interception.
   # A failed restore is retained and retried after the local DNS process starts.
@@ -1929,7 +1599,7 @@ start() {
     log "Android CA bundle unavailable; starting without SSL_CERT_FILE"
     CA_BUNDLE=''
   fi
-  sync_rules_on_update
+  refresh_factory_rules || log "failed to refresh factory rules backup"
   seed_filter_cache
   local seeded=$?
   migrate_config
@@ -1938,9 +1608,9 @@ start() {
     if [ "$seeded" -eq 0 ] || [ "$migrated" -eq 0 ] || ! has_current_launch_environment; then
       local runpid
       runpid=$(state_get pid 2>/dev/null)
-      case "$runpid" in ''|*[!0-9]*|0) ;; *) kill "$runpid" 2>/dev/null ;; esac
+      case "$runpid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$runpid" AdGuardHome && kill "$runpid" 2>/dev/null ;; esac
       portable_sleep 1
-      if is_running; then runpid=$(state_get pid 2>/dev/null); case "$runpid" in ''|*[!0-9]*|0) ;; *) kill -9 "$runpid" 2>/dev/null ;; esac; fi
+      if is_running; then runpid=$(state_get pid 2>/dev/null); case "$runpid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$runpid" AdGuardHome && kill -9 "$runpid" 2>/dev/null ;; esac; fi
       state_set pid 0
       state_set ssl_cert_file ''
       state_set status stopped
@@ -1964,9 +1634,9 @@ start() {
   fi
   state_set pid 0
   if [ -n "$CA_BUNDLE" ] && [ -s "$CA_BUNDLE" ]; then
-    SSL_CERT_FILE="$CA_BUNDLE" "$AGH_BIN" -c "$CONFIG" -w "$DATA_DIR/work" >> "$LOG_FILE" 2>&1 &
+    SSL_CERT_FILE="$CA_BUNDLE" "$AGH_BIN" --no-check-update -c "$CONFIG" -w "$DATA_DIR/work" 9>&- 8>&- >> "$LOG_FILE" 2>&1 &
   else
-    "$AGH_BIN" -c "$CONFIG" -w "$DATA_DIR/work" >> "$LOG_FILE" 2>&1 &
+    "$AGH_BIN" --no-check-update -c "$CONFIG" -w "$DATA_DIR/work" 9>&- 8>&- >> "$LOG_FILE" 2>&1 &
   fi
   local pid=$!
   state_set pid "$pid"
@@ -2002,9 +1672,9 @@ start() {
   state_set pid 0
   state_set ssl_cert_file ''
   state_set status stopped
-  log "service failed to start"
   local reason
-  reason=$(tail -n 30 "$LOG_FILE" 2>/dev/null | grep -aiE "address already in use|permission denied|no such file|not executable|exec format|error|failed|fatal" | tail -n 1 | cut -c1-200)
+  reason=$(tail -n 30 "$LOG_FILE" 2>/dev/null | grep -aiE "address already in use|permission denied|no such file|not executable|exec format|error|failed|fatal" | grep -vF "service failed to start" | tail -n 1 | cut -c1-200)
+  log "service failed to start"
   if [ -n "$reason" ]; then
     echo "failed: $reason"
   else
@@ -2037,7 +1707,12 @@ stop() {
   # Proxy configurations may use AdGuard Home as their only DNS upstream.
   # Restore them before stopping the local resolver.
   proxy_control suspend >/dev/null 2>&1 || log "proxy compatibility suspend failed"
-  stop_app_cleaner
+  stop_app_cleaner || {
+    state_set disabled_boot_id ''
+    log "failed to restore private DNS; keeping recovery data"
+    echo private-dns-restore-failed
+    return 1
+  }
   # Never kill the only reachable DNS endpoint until Android's resolver has
   # accepted its original servers.  A missing companion helper therefore
   # leaves AdGuard Home running instead of disconnecting the whole device.
@@ -2052,9 +1727,9 @@ stop() {
   if is_running; then
     local runpid
     runpid=$(state_get pid 2>/dev/null)
-    case "$runpid" in ''|*[!0-9]*|0) ;; *) kill "$runpid" 2>/dev/null ;; esac
+    case "$runpid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$runpid" AdGuardHome && kill "$runpid" 2>/dev/null ;; esac
     portable_sleep 1
-    if is_running; then runpid=$(state_get pid 2>/dev/null); case "$runpid" in ''|*[!0-9]*|0) ;; *) kill -9 "$runpid" 2>/dev/null ;; esac; fi
+    if is_running; then runpid=$(state_get pid 2>/dev/null); case "$runpid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$runpid" AdGuardHome && kill -9 "$runpid" 2>/dev/null ;; esac; fi
   fi
   state_set pid 0
   state_set ssl_cert_file ''
@@ -2082,7 +1757,7 @@ restart_service() {
   # 导致控制桥 RPC 超时、重启卡死;直接停掉核心再拉起。
   state_set disabled_boot_id ''
   proxy_control suspend >/dev/null 2>&1 || log "proxy compatibility suspend failed"
-  stop_app_cleaner
+  stop_app_cleaner || { echo private-dns-restore-failed; return 1; }
   # 尽力恢复原 DNS;即使失败也继续,因为 start 会立即重新接管。
   resolver_restore || log "resolver restore failed during restart; continuing because service will start again"
   remove_iptables_rules
@@ -2090,9 +1765,9 @@ restart_service() {
   if is_running; then
     local runpid
     runpid=$(state_get pid 2>/dev/null)
-    case "$runpid" in ''|*[!0-9]*|0) ;; *) kill "$runpid" 2>/dev/null ;; esac
+    case "$runpid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$runpid" AdGuardHome && kill "$runpid" 2>/dev/null ;; esac
     portable_sleep 1
-    if is_running; then runpid=$(state_get pid 2>/dev/null); case "$runpid" in ''|*[!0-9]*|0) ;; *) kill -9 "$runpid" 2>/dev/null ;; esac; fi
+    if is_running; then runpid=$(state_get pid 2>/dev/null); case "$runpid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$runpid" AdGuardHome && kill -9 "$runpid" 2>/dev/null ;; esac; fi
   fi
   state_set pid 0
   state_set ssl_cert_file ''
@@ -2167,21 +1842,28 @@ export_logs() {
 }
 
 case "$1" in
-  start|stop|restart|rules|cleanup|recover|migrate|filter-seed|factory-rules|network-failsafe|network-alert-ack|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
+  start|stop|restart|rules|cleanup|recover|migrate|filter-seed|factory-rules|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
     mkdir -p "$DATA_DIR/logs" 2>/dev/null
     echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control action: $1" >> "$DATA_DIR/logs/control.log"
     ;;
 esac
 
 case "$1" in
-  start|stop|restart|rules|cleanup|recover|migrate|sync|resolver-sync|filter-seed|network-failsafe|network-alert-ack|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
+  supervisor-start|apps-add|apps-remove|apps-get|start|stop|restart|rules|cleanup|recover|migrate|sync|resolver-sync|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
     acquire_control_lock "$1" || { echo busy; exit 75; } ;;
 esac
 
 case "$1" in
-  start) start ;;
+  apps-get) app_status ;;
+  apps-profiles) app_profiles ;;
+  apps-add|apps-remove) app_edit "$1" "$2" ;;
+  supervisor-start)
+    if [ -f "$MODDIR/.agh-uninstalling" ] || [ ! -x "$AGH_BIN" ]; then exit 75; fi
+    if [ -n "$(state_get disabled_boot_id)" ] || is_running; then exit 0; fi
+    start ;;
+  start) [ ! -e "$MODDIR/.agh-uninstalling" ] || exit 75; start ;;
   stop) stop ;;
-  restart) restart_service ;;
+  restart) [ ! -e "$MODDIR/.agh-uninstalling" ] || exit 75; restart_service ;;
   status)
     if is_running; then
       if iptables_fallback_active; then
@@ -2194,17 +1876,17 @@ case "$1" in
     fi
     ;;
   rules) rules ;;
-  filter-seed) seed_filter_cache; result=$?; [ "$result" -eq 0 ] || [ "$result" -eq 1 ]; echo filter-cache-ready ;;
+  filter-seed)
+    seed_filter_cache
+    case "$?" in
+      0|1) echo filter-cache-ready ;;
+      *) echo filter-cache-failed; exit 1 ;;
+    esac ;;
   factory-rules) factory_rules ;;
-  rules-sync) copy_template_rules ;;
-  network-failsafe) network_failsafe ;;
-  network-alert) network_alert ;;
-  network-alert-ack) network_alert_ack ;;
-  network-watch) network_watch ;;
   # cleanup is the supervisor's pre-start transaction.  Restoring proxy
   # configuration here causes a restore/re-apply restart loop.  Explicit
   # stop, recover, proxy-disable and uninstall still restore it.
-  cleanup) stop_app_cleaner; resolver_restore; result=$?; remove_iptables_rules; iptables_fallback_clear; echo rules-removed; exit "$result" ;;
+  cleanup) result=0; stop_app_cleaner || result=1; resolver_restore || result=1; remove_iptables_rules; iptables_fallback_clear; echo rules-removed; exit "$result" ;;
   recover) stop ;;
   resolver-sync) resolver_sync ;;
   sync) sync_all ;;
@@ -2220,6 +1902,21 @@ case "$1" in
   proxy-subscription-apply) proxy_control subscription-apply "$2" ;;
   proxy-subscription-delete) proxy_control subscription-delete ;;
   logs-clean) clean_logs ;;
+  diagnose)
+    [ -r "$LOG_FILE" ] || exit 1
+    missing=0
+    for id in 1721861844 1721861846 1735560833 1735560834; do
+      [ -s "$FILTER_CACHE_DIR/$id.txt" ] || missing=$((missing+1))
+    done
+    tail -n 400 "$LOG_FILE" | awk -v missing="$missing" '
+      { s=tolower($0) }
+      s ~ /http[^0-9]*429|status[^0-9]*429|too many requests/ {rate++}
+      s ~ /timeout|timed out|deadline exceeded/ {timeout++}
+      s ~ /address already in use/ {port++}
+      s ~ /unknown current schema|failed to parse config/ {config++}
+      s ~ /certificate|tls handshake/ && s ~ /fail|error|invalid|expired|unknown authority/ {tls++}
+      END {printf "%d %d %d %d %d %d\n", rate, timeout, port, config, tls, missing}'
+    ;;
   logs-export) export_logs ;;
   port-set)
     case "$2" in
@@ -2254,5 +1951,5 @@ case "$1" in
     fi
     ;;
   migrate) migrate ;;
-  *) echo "Usage: $0 {start|stop|restart|status|rules|cleanup|network-info|migrate|filter-seed|factory-rules|network-failsafe|network-alert|network-alert-ack|proxy-enable|proxy-disable|proxy-status|proxy-sync|proxy-paths|proxy-path-add|proxy-path-delete|proxy-subscription|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set|port-get|rules-sync}"; exit 64 ;;
+  *) echo "Usage: $0 {start|stop|restart|status|rules|cleanup|network-info|migrate|filter-seed|factory-rules|proxy-enable|proxy-disable|proxy-status|proxy-sync|proxy-paths|proxy-path-add|proxy-path-delete|proxy-subscription|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|diagnose|logs-clean|logs-export|port-set|port-get}"; exit 64 ;;
 esac

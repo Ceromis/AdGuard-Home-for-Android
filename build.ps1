@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 # 让 gradle / clang 等原生命令的非零退出码不直接终止脚本;
 # 我们用 $LASTEXITCODE 显式判断,而不是靠 PowerShell 默认行为。
 if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
@@ -20,11 +20,13 @@ if (-not (Test-Path -LiteralPath $sdkRoot)) {
 $env:ANDROID_HOME = $sdkRoot
 $env:ANDROID_SDK_ROOT = $sdkRoot
 $gradle = Join-Path $appRoot 'gradlew.bat'
-$ndk = Get-ChildItem (Join-Path $sdkRoot 'ndk') -Directory | Sort-Object Name -Descending | Select-Object -First 1
+$ndk = Get-ChildItem (Join-Path $sdkRoot 'ndk') -Directory |
+    Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' -and (Test-Path (Join-Path $_.FullName 'toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android24-clang.cmd')) } |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 if (-not $ndk) {
     throw 'Android NDK not found. Install it under the configured Android SDK.'
 }
-$clang = Join-Path $ndk.FullName 'toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android26-clang.cmd'
+$clang = Join-Path $ndk.FullName 'toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android24-clang.cmd'
 if (-not (Test-Path -LiteralPath $clang)) {
     throw "ARM64 Android compiler not found: $clang"
 }
@@ -88,6 +90,17 @@ $templateContent = $templateContent -replace '^\xEF\xBB\xBF', ''
 $generatedContent = $templateContent -replace 'TOKEN_PLACEHOLDER', $tokenEscaped
 [System.IO.File]::WriteAllText($constantsTarget, $generatedContent, [System.Text.UTF8Encoding]::new($false))
 
+# Standalone resolver classpath, independent of manager APK upgrades and dex optimizations.
+$resolverBuild = Join-Path $projectRoot 'dist\resolver-classes'
+$resolverJar = Join-Path $projectRoot 'module\system\etc\agh-resolver.jar'
+New-Item -ItemType Directory -Force -Path $resolverBuild,(Split-Path $resolverJar) | Out-Null
+$androidJar = Join-Path $sdkRoot 'platforms\android-37.0\android.jar'
+if (-not (Test-Path $androidJar)) { $androidJar = Join-Path $sdkRoot 'platforms\android-37\android.jar' }
+& (Join-Path $env:JAVA_HOME 'bin\javac.exe') --release 8 -encoding UTF-8 -classpath $androidJar -d $resolverBuild (Join-Path $appRoot 'app\src\main\java\com\adguardhome\android\DnsSetter.java')
+if ($LASTEXITCODE -ne 0) { throw 'Resolver compile failed' }
+& (Join-Path $sdkRoot 'build-tools\37.0.0\d8.bat') --min-api 24 --lib $androidJar --output $resolverJar (Join-Path $resolverBuild 'com\adguardhome\android\DnsSetter.class')
+if ($LASTEXITCODE -ne 0) { throw 'Resolver dex build failed' }
+
 Push-Location $appRoot
 try {
     if (Test-Path -LiteralPath $gradle) {
@@ -95,8 +108,9 @@ try {
         # 在 gradle 调用前临时切到 Continue,避免 lint 抛错时把整个脚本炸掉。
         $local:EAP = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        & $gradle clean assembleDebug --no-daemon 2>&1 | Out-Null
+        & $gradle assemblePerformance --no-daemon
         $assembleOk = ($LASTEXITCODE -eq 0)
+        if (-not $assembleOk) { throw 'Performance APK build failed.' }
         if ($assembleOk) {
             # Generate lint models in a fresh task graph. Recent AGP versions
             # can lose the report model when clean, assemble and lint run together.
@@ -104,7 +118,11 @@ try {
             # failure during lint analysis" 错误。这是 lint 自身的问题,不是源码问题;
             # 编译产物已经成功,这里把 lint 失败降级为警告,不阻塞打包。
             try {
-                & $gradle lintDebug --no-daemon --rerun-tasks 2>&1 | Out-Null
+                $buildJavaHome = $env:JAVA_HOME
+                try {
+                    if ($env:AGH_LINT_JAVA_HOME) { $env:JAVA_HOME = $env:AGH_LINT_JAVA_HOME }
+                    & $gradle lintPerformance -x :app:compilePerformanceJavaWithJavac --no-daemon
+                } finally { $env:JAVA_HOME = $buildJavaHome }
                 if ($LASTEXITCODE -ne 0) {
                     Write-Host "WARN: lint step failed (exit $LASTEXITCODE), skipping — APKs already produced."
                 }
@@ -130,21 +148,22 @@ if (-not (Test-Path -LiteralPath $pyScriptPath)) {
     throw "build_zip.py missing at $pyScriptPath"
 }
 
-$appApk = Join-Path $appRoot 'app\build\outputs\apk\debug\app-debug.apk'
+$appApk = Join-Path $appRoot 'app\build\outputs\apk\performance\app-performance.apk'
 if (-not (Test-Path -LiteralPath $appApk)) {
-    throw "Missing debug APK at $appApk"
+    throw "Missing performance APK at $appApk"
 }
-$distApk = Join-Path $dist 'AdGuardHome-Android-debug.apk'
+$distApk = Join-Path $dist 'AdGuardHome-Android-performance.apk'
 Copy-Item $appApk $distApk -Force
 
 # module.prop 只保留主版本描述,直接复制进包。
 $propPatch = Join-Path $dist 'module.prop'
 Copy-Item (Join-Path $module 'module.prop') $propPatch -Force
 
-$zipPath = Join-Path $dist 'AdGuardHome-Android-v1.2.8-beta2.zip'
+$zipPath = Join-Path $dist 'AdGuardHome-Android-v1.2.9.zip'
 & python $pyScriptPath $module $zipPath $distApk $propPatch
+if ($LASTEXITCODE -ne 0) { throw 'Module ZIP build failed.' }
 Remove-Item -LiteralPath $propPatch -Force -ErrorAction SilentlyContinue
 
 Write-Host "  APK: $distApk"
 Write-Host "  Module: $zipPath"
-Remove-Item -LiteralPath $pyScriptPath -Force -ErrorAction SilentlyContinue
+# build_zip.py is kept in the source tree for reproducible rebuilds

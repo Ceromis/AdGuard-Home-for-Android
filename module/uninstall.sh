@@ -33,6 +33,8 @@ restore_ok=1                                                  # 恢复状态标�
 mkdir -p "$LOG_DIR"
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') uninstall: $*" >> "$UNINSTALL_LOG"; }
 log "started"
+touch "$MODDIR/.agh-uninstalling" || log "unable to mark supervisor shutdown"
+. "$MODDIR/system/bin/aghstate" || exit 1
 
 # ==============================================================================
 # IFW 恢复函数
@@ -89,36 +91,39 @@ restore_ifw || { log "IFW restore failed"; restore_ok=0; }
 # 并等待最多 5 秒确认退出，避免后续 rm -rf 删数据目录时仍有进程写入。
 # ==============================================================================
 terminate_pid() {
-  local pid=$1
-  case "$pid" in
-    ''|*[!0-9]*) return 0 ;;
-  esac
+  local pid=$1 name=$2 waited=0
+  agh_pid_matches "$pid" "$name" || return 0
   kill "$pid" 2>/dev/null || :
-  waited=0
   while [ "$waited" -lt 25 ]; do
-    kill -0 "$pid" 2>/dev/null || return 0
+    agh_pid_matches "$pid" "$name" || return 0
     sleep 0.2
     waited=$((waited + 1))
   done
-  if kill -0 "$pid" 2>/dev/null; then
+  if agh_pid_matches "$pid" "$name"; then
     log "pid=$pid still alive after SIGTERM; sending SIGKILL"
-    kill -9 "$pid" 2>/dev/null || :
+    kill -9 "$pid" 2>/dev/null || restore_ok=0
   fi
 }
 
 for key in pid bridge_pid appclean_pid; do
-  pid=$(sed -n "s|^$key: ||p" "$DATA_DIR/adgyaml" 2>/dev/null | sed -n '1p')
-  terminate_pid "$pid"
-done
-for pid_file in "$DATA_DIR/agh.pid" "$DATA_DIR/aghbridge.pid" "$DATA_DIR/appclean.pid"; do
-  [ -s "$pid_file" ] || continue
-  terminate_pid "$(cat "$pid_file" 2>/dev/null)"
+  case "$key" in
+    pid) name=AdGuardHome; legacy=agh ;;
+    bridge_pid) name=aghbridge; legacy=aghbridge ;;
+    appclean_pid) name=aghappclean; legacy=appclean ;;
+  esac
+  terminate_pid "$(state_get "$key")" "$name"
+  pid_file="$DATA_DIR/$legacy.pid"
+  [ -s "$pid_file" ] && terminate_pid "$(cat "$pid_file")" "$name"
 done
 
 # ==============================================================================
 # 步骤 4：卸载配套 Android App
 # ==============================================================================
-pm uninstall com.adguardhome.android >/dev/null 2>&1
+manager=com.adguardhome.android.standard
+if pm path --user 0 "$manager" 2>/dev/null | grep -q '^package:' ||
+   pm path "$manager" 2>/dev/null | grep -q '^package:'; then
+  pm uninstall "$manager" >> "$UNINSTALL_LOG" 2>&1 || { log "manager uninstall failed"; restore_ok=0; }
+fi
 
 # ==============================================================================
 # 步骤 5：清理数据目录

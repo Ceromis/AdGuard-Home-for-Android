@@ -10,7 +10,7 @@ class ManagerApplication : Application() {
         super.onCreate()
         ModuleControlClient.init(this)
         // 旧版暂停倒计时服务已移除,清理遗留的通知渠道。
-        runCatching {
+        if (Build.VERSION.SDK_INT >= 26) runCatching {
             getSystemService(android.app.NotificationManager::class.java)
                 .deleteNotificationChannel("protection_pause_countdown")
         }
@@ -33,3 +33,5 @@ class ManagerApplication : Application() {
         }
     }
 }
+
+

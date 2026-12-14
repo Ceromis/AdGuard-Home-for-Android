@@ -17,37 +17,94 @@ log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') appclean: $*" >> "$DATA_DIR/logs/appclean.log"
 }
 
+# ----------------------------------------------------------------------------
+# 1.2.9-beta2: 兼容 ROM 的休眠与单调时钟
+#
+# 旧代码在维护循环里直接 `sleep 60`。部分 ROM 的 /system/bin/sleep 是失效的
+# toybox applet 软链(执行报 "/system/bin/sleep: No such file or directory",
+# 且 shell 不会回退到 PATH 里靠后的 busybox),于是 while 循环退化成无间隔
+# 忙循环:现场日志 311 行里有 294 行是这条报错,并反复执行 rm -rf 清缓存。
+#
+# 这里复用 aghctl 的 portable_sleep 思路,逐个尝试可用的 sleep 提供者并校验
+# 退出码;再用 /proc/uptime 校验是否真的等够了时间。任何一环失败都退出循环,
+# 绝不允许再退化成忙循环 —— 起不来的清理器最多是少做几次缓存清理,而
+# 转起来的忙循环会持续吃 CPU 和 I/O。
+# ----------------------------------------------------------------------------
+portable_sleep() {
+  local seconds=${1:-1} provider
+  for provider in /system/bin/toybox /system/bin/toolbox \
+                  /system/bin/busybox /system/xbin/busybox \
+                  /data/adb/magisk/busybox /data/adb/ksu/bin/busybox \
+                  /data/adb/ap/bin/busybox; do
+    [ -x "$provider" ] || continue
+    "$provider" sleep "$seconds" >/dev/null 2>&1 && return 0
+  done
+  if command -v busybox >/dev/null 2>&1; then
+    busybox sleep "$seconds" >/dev/null 2>&1 && return 0
+  fi
+  if command -v sleep >/dev/null 2>&1; then
+    sleep "$seconds" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
 
+boot_seconds() {
+  local up rest
+  IFS=' ' read -r up rest < /proc/uptime 2>/dev/null || return 1
+  up=${up%%.*}
+  case "$up" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$up"
+}
 
-save_private_dns_state() {
-  [ "$(state_get private_dns_saved)" = "1" ] && return 0
-  state_set private_dns_mode "$(settings get global private_dns_mode 2>/dev/null)" || return 1
-  state_set private_dns_specifier "$(settings get global private_dns_specifier 2>/dev/null)" || return 1
-  state_set private_dns_saved 1
-  log "saved private DNS state"
+restore_dns_setting() {
+  local key=$1 value=$2 actual
+  actual=$(settings get global "$key" 2>/dev/null) || return 1
+  if [ "$value" = "$actual" ]; then return 0; fi
+  case "$value:$actual" in null:|:null) return 0 ;; esac
+  case "$value" in
+    ''|null) settings delete global "$key" >/dev/null 2>&1 || return 1 ;;
+    *) settings put global "$key" "$value" >/dev/null 2>&1 || return 1 ;;
+  esac
+  actual=$(settings get global "$key" 2>/dev/null) || return 1
+  case "$value" in
+    ''|null) [ "$actual" = null ] || [ -z "$actual" ] ;;
+    *) [ "$actual" = "$value" ] ;;
+  esac
 }
 
 restore_private_dns_state() {
-  local mode specifier
-  [ "$(state_get private_dns_saved)" = "1" ] || return 0
-  mode=$(state_get private_dns_mode)
-  specifier=$(state_get private_dns_specifier)
-  case "$mode" in ''|null) settings delete global private_dns_mode >/dev/null 2>&1 ;; *) settings put global private_dns_mode "$mode" >/dev/null 2>&1 || return 1 ;; esac
-  case "$specifier" in ''|null) settings delete global private_dns_specifier >/dev/null 2>&1 ;; *) settings put global private_dns_specifier "$specifier" >/dev/null 2>&1 || return 1 ;; esac
-  state_set private_dns_saved 0
+  local saved mode specifier
+  saved=$(state_get private_dns_saved) || return 1
+  case "$saved" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
+  mode=$(state_get private_dns_mode) || return 1
+  specifier=$(state_get private_dns_specifier) || return 1
+  # Restore the hostname first so strict mode never starts without its provider.
+  restore_dns_setting private_dns_specifier "$specifier" || { log "private DNS hostname restore failed, retaining backup"; return 1; }
+  restore_dns_setting private_dns_mode "$mode" || { log "private DNS mode restore failed, retaining backup"; return 1; }
+  state_set private_dns_saved 0 || return 1
   state_set private_dns_mode ''
   state_set private_dns_specifier ''
   log "restored private DNS state"
+  return 0
 }
 
 stop_cleaner() {
-  local pid
-  pid=$(state_get appclean_pid 2>/dev/null)
-  case "$pid" in
-    ''|*[!0-9]*|0) ;;
-    *) kill "$pid" 2>/dev/null ;;
-  esac
-  state_set appclean_pid 0
+  local pid waited=0
+  pid=$(state_get appclean_pid 2>/dev/null) || return 1
+  if agh_pid_matches "$pid" aghappclean; then
+    kill "$pid" 2>/dev/null || :
+    while agh_pid_matches "$pid" aghappclean; do
+      if [ "$waited" -ge 15 ]; then
+        kill -9 "$pid" 2>/dev/null || return 1
+        portable_sleep 0.1
+        agh_pid_matches "$pid" aghappclean && return 1
+        break
+      fi
+      portable_sleep 0.1
+      waited=$((waited + 1))
+    done
+  fi
+  state_set appclean_pid 0 || return 1
   restore_private_dns_state
 }
 
@@ -56,12 +113,12 @@ request_refresh() {
   pid=$(state_get appclean_pid 2>/dev/null)
   case "$pid" in
     ''|*[!0-9]*|0) ;;
-    *) kill -USR1 "$pid" 2>/dev/null ;;
+    *) agh_pid_matches "$pid" aghappclean && kill -USR1 "$pid" 2>/dev/null ;;
   esac
 }
 
 case "$1" in
-  --stop) stop_cleaner; exit 0 ;;
+  --stop) stop_cleaner; exit $? ;;
   --refresh) request_refresh; exit 0 ;;
 esac
 
@@ -69,7 +126,7 @@ state_init || exit 1
 previous=$(state_get appclean_pid 2>/dev/null)
 case "$previous" in
   *[!0-9]*|''|0) ;;
-  *) kill -0 "$previous" 2>/dev/null && exit 0 ;;
+  *) agh_pid_matches "$previous" aghappclean && kill -0 "$previous" 2>/dev/null && exit 0 ;;
 esac
 
 state_set appclean_pid "$$"
@@ -196,14 +253,17 @@ clear_app_caches() {
 }
 
 force_system_policy() {
-  save_private_dns_state || log "failed to save private DNS state"
-  [ "$(settings get global private_dns_mode 2>/dev/null)" = "off" ] || \
-    settings put global private_dns_mode off >/dev/null 2>&1
-  specifier=$(settings get global private_dns_specifier 2>/dev/null)
-  case "$specifier" in
-    ''|null) ;;
-    *) settings delete global private_dns_specifier >/dev/null 2>&1 ;;
-  esac
+  if save_private_dns_state; then
+    [ "$(settings get global private_dns_mode 2>/dev/null)" = "off" ] ||
+      settings put global private_dns_mode off >/dev/null 2>&1
+    specifier=$(settings get global private_dns_specifier 2>/dev/null)
+    case "$specifier" in
+      ''|null) ;;
+      *) settings delete global private_dns_specifier >/dev/null 2>&1 ;;
+    esac
+  else
+    log "private DNS backup failed; leaving settings untouched"
+  fi
   # The installer backed up IFW; keep it clear while filtering is active.
   # uninstall.sh restores the saved pre-module state.
   [ -d "$IFW_DIR" ] && rm -rf "$IFW_DIR"/* 2>/dev/null
@@ -222,7 +282,17 @@ clear_app_caches
 force_system_policy
 
 while :; do
-  sleep 60
+  before=$(boot_seconds)
+  portable_sleep 60 || {
+    log "no usable sleep provider on this ROM; stopping the maintenance loop to avoid a busy spin"
+    break
+  }
+  after=$(boot_seconds)
+  # 提供者若"成功"却没有真正等待,同样按失败处理。
+  if [ -n "$before" ] && [ -n "$after" ] && [ "$((after - before))" -lt 30 ]; then
+    log "sleep provider returned without waiting; stopping the maintenance loop to avoid a busy spin"
+    break
+  fi
   cleanup_targets
   clear_app_caches
   force_system_policy

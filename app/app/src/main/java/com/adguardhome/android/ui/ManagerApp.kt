@@ -1,12 +1,16 @@
 package com.adguardhome.android.ui
 
 import android.content.Intent
-import android.content.pm.PackageManager
+import androidx.core.graphics.drawable.toBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import android.net.Uri
 import android.util.Base64
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -18,7 +22,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -31,12 +38,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -44,6 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -53,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalDensity
 import com.adguardhome.android.ApiClient
+import com.adguardhome.android.CoreConsoleActivity
 import com.adguardhome.android.ModuleControlClient
 import com.adguardhome.android.parsePortOutput
 import com.adguardhome.android.syncApiPortFromBridge
@@ -62,14 +77,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.time.Instant
-import top.yukonga.miuix.kmp.blur.*
-import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.basic.Card as MiuixCard
+import top.yukonga.miuix.kmp.basic.Card as MiuixCardBase
+import top.yukonga.miuix.kmp.basic.CardDefaults as MiuixCardDefaults
 import top.yukonga.miuix.kmp.basic.Button as MiuixButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults as MiuixButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
@@ -83,8 +99,31 @@ import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.window.WindowDialog
 
-private data class QueryEntry(val domain: String, val type: String, val client: String, val blocked: Boolean, val status: String, val reason: String = "", val rule: String = "")
-private data class FilterEntry(val name: String, val url: String, val rules: Int, val enabled: Boolean)
+private val queryRuleName = Regex("[a-z0-9_-]{1,63}(\\.[a-z0-9_-]{1,63})*")
+
+private data class QueryEntry(val domain: String, val type: String, val client: String, val reason: String) {
+    val name = domain.trimEnd('.').lowercase()
+    val reverseLookup = type.equals("PTR", ignoreCase = true) &&
+        (name.endsWith(".ip6.arpa") || name.endsWith(".in-addr.arpa"))
+    val status = when {
+        reason == "FilteredInvalid" -> "无效查询"
+        reason.startsWith("Rewrite") || reason == "FilteredSafeSearch" -> "已重写"
+        reason.startsWith("Filtered") || reason.startsWith("Blocked") -> "已拦截"
+        else -> "已放行"
+    }
+    val blocked = status == "已拦截"
+    val canEditRule = name.length <= 253 && queryRuleName.matches(name) &&
+        (status == "已放行" || blocked)
+    val blockRule = "||$name^\$important"
+    val allowRule = "@@$blockRule"
+}
+private enum class FilterList(val label: String, val key: String, val whitelist: Boolean) {
+    BLOCK("拦截列表", "filters", false),
+    ALLOW("允许列表", "whitelist_filters", true),
+    APPS("应用白名单", "apps", false),
+}
+
+private data class FilterEntry(val name: String, val url: String, val rules: Int, val enabled: Boolean, val id: Long = 0)
 private data class EditableRule(val id: Long, val value: String)
 private object RulePreloadCache { var values: List<String>? = null }
 private const val FILTER_SNAPSHOT_PREFS = "filter_subscription_snapshot"
@@ -137,30 +176,30 @@ private enum class MainPage(val label: String, val icon: ImageVector) {
     HOME("概览", Icons.Rounded.Home), LOG("查询", Icons.Rounded.ListAlt),
     FILTERS("过滤", Icons.Rounded.FilterAlt), SETTINGS("设置", Icons.Rounded.Settings)
 }
-private enum class SubPage { NONE, PROXY, THEME, DNS, RULES, ABOUT, LIVE_ISLAND }
+private enum class SubPage { NONE, PROXY, THEME, DNS, RULES, ABOUT, LIVE_ISLAND, AI }
 private enum class ConfirmKind { UPDATE_FILTERS, CLEAR_CACHE, CLEAR_LOGS, RESTART, RECOVER }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AdGuardManager() {
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("manager_state", 0) }
+    var extensionsEnabled by remember(prefs) {
+        mutableStateOf(prefs.getBoolean("extensions_enabled", false))
+    }
+    fun activateExtensions() {
+        if (extensionsEnabled) return
+        extensionsEnabled = true
+        prefs.edit().putBoolean("extensions_enabled", true).apply()
+        Toast.makeText(context, "扩展测试功能已激活", Toast.LENGTH_SHORT).show()
+    }
     var subPage by remember { mutableStateOf(SubPage.NONE) }
     var renderedSubPage by remember { mutableStateOf(SubPage.NONE) }
     var backProgress by remember { mutableFloatStateOf(0f) }
     var predictiveCommit by remember { mutableStateOf(false) }
     val theme = LocalThemeSettings.current.value
     val activity = LocalActivity.current
-    val backdrop = rememberLayerBackdrop()
-    val control = remember { ModuleControlClient() }
-    var networkAlert by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            if (networkAlert == null) {
-                withContext(Dispatchers.IO) { runCatching { control.execute("network-alert") } }
-                    .onSuccess { result -> if (result.code == 0 && result.output.isNotBlank()) networkAlert = result.output.trim() }
-            }
-            delay(1_000)
-        }
-    }
+    val backdrop = rememberLayerBackdrop(theme.style == UiStyle.MIUIX && theme.blurBars)
     LaunchedEffect(subPage) {
         if (subPage != SubPage.NONE) {
             renderedSubPage = subPage
@@ -196,36 +235,66 @@ fun AdGuardManager() {
     val scope = rememberCoroutineScope()
     val primaryPageDepth by animateFloatAsState(
         targetValue = if (subPage == SubPage.NONE) 0f else 1f,
-        animationSpec = tween(420),
+        animationSpec = tween(320, easing = FastOutSlowInEasing),
         label = "primary page depth",
     )
-    val page = MainPage.entries[pager.currentPage]
-    val bottomBar = @Composable {
-        ManagerBottomBar(page, { target -> scope.launch { pager.animateScrollToPage(target.ordinal) } }, theme, backdrop)
+    val page by remember(pager, theme.style, theme.floatingBar) {
+        derivedStateOf { MainPage.entries[if (theme.style == UiStyle.MIUIX && theme.floatingBar) pager.targetPage else pager.currentPage] }
     }
+    val touchingBar = remember { mutableStateOf(false) }
+    // Warm adjacent pages in small steps after the first frame. Keep their lists
+    // composed so a return trip does not rebuild them in the middle of a swipe.
+    var retained by remember { mutableIntStateOf(0) }
+    LaunchedEffect(pager) {
+        while (retained < MainPage.entries.lastIndex) {
+            delay(260)
+            if (!touchingBar.value && !pager.isScrollInProgress && subPage == SubPage.NONE) retained++
+        }
+    }
+    val bottomBar = @Composable {
+        ManagerBottomBar(page, { target -> scope.launch {
+            val distance = abs(pager.currentPage - target.ordinal)
+            pager.animateScrollToPage(target.ordinal, animationSpec = tween(
+                durationMillis = 330 + 45 * distance.coerceAtMost(2),
+                easing = androidx.compose.animation.core.CubicBezierEasing(.22f, .72f, .18f, 1f)))
+        } }, theme, backdrop, touchingBar)
+    }
+    val currentBackdrop by rememberUpdatedState(backdrop)
     val content = remember { movableContentOf<PaddingValues> { padding ->
         HorizontalPager(
             state = pager,
-            modifier = Modifier.fillMaxSize().layerBackdrop(backdrop).padding(
+            modifier = Modifier.fillMaxSize().layerBackdrop(currentBackdrop).padding(
                 start = padding.calculateStartPadding(androidx.compose.ui.unit.LayoutDirection.Ltr),
                 top = padding.calculateTopPadding(),
                 end = padding.calculateEndPadding(androidx.compose.ui.unit.LayoutDirection.Ltr),
             ),
-            beyondViewportPageCount = 3,
+            beyondViewportPageCount = retained,
         ) { index ->
-            when (MainPage.entries[index]) {
-                MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage() }
-                MainPage.LOG -> ManagerPageScaffold("查询") { QueryLogPage() }
-                MainPage.FILTERS -> ManagerPageScaffold("过滤") { FiltersPage() }
-                MainPage.SETTINGS -> ManagerPageScaffold("设置") {
-                    SettingsPage(
-                        { subPage = SubPage.PROXY },
-                        { subPage = SubPage.THEME },
-                        { subPage = SubPage.DNS },
-                        { subPage = SubPage.RULES },
-                        { subPage = SubPage.ABOUT },
-                        { subPage = SubPage.LIVE_ISLAND },
-                    )
+            val animatePager = LocalThemeSettings.current.value.style == UiStyle.MIUIX
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                if (animatePager) {
+                    val distance = abs(pager.getOffsetDistanceInPages(index)).coerceAtMost(1f)
+                    scaleX = 1f - .035f * distance
+                    scaleY = scaleX
+                    compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
+                    alpha = 1f - distance * .22f
+                }
+            }) {
+                when (MainPage.entries[index]) {
+                    MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage(pager.settledPage == index) }
+                    MainPage.LOG -> ManagerPageScaffold("查询") { QueryLogPage(pager.settledPage == index) }
+                    MainPage.FILTERS -> ManagerPageScaffold("过滤") { FiltersPage(pager.settledPage == index) }
+                    MainPage.SETTINGS -> ManagerPageScaffold("设置") {
+                        SettingsPage(
+                            { subPage = SubPage.PROXY },
+                            { subPage = SubPage.THEME },
+                            { subPage = SubPage.DNS },
+                            { subPage = SubPage.RULES },
+                            { subPage = SubPage.ABOUT },
+                            { subPage = SubPage.LIVE_ISLAND },
+                            openAi = if (extensionsEnabled) ({ subPage = SubPage.AI }) else null,
+                        )
+                    }
                 }
             }
         }
@@ -246,13 +315,13 @@ fun AdGuardManager() {
         } else {
             Scaffold(
                 bottomBar = bottomBar,
-                containerColor = MaterialTheme.colorScheme.background,
+                containerColor = pageContainerColor(MaterialTheme.colorScheme.background),
                 contentWindowInsets = WindowInsets(0),
             ) { content(it) }
         }
         AnimatedVisibility(
             visible = subPage != SubPage.NONE,
-            enter = slideInHorizontally(animationSpec = tween(420)) { it } + fadeIn(tween(300)),
+            enter = slideInHorizontally(animationSpec = tween(320, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(200)),
             exit = if (predictiveCommit) ExitTransition.None else
                 slideOutHorizontally(animationSpec = tween(220)) { it } + fadeOut(tween(140)),
             modifier = Modifier.fillMaxSize(),
@@ -261,29 +330,16 @@ fun AdGuardManager() {
                 Modifier
                     .fillMaxSize()
                     .graphicsLayer { translationX = backProgress * size.width }
+                    // 子页面必须保持不透明以遮住主页,自定义背景图叠在底色之上。
                     .background(MaterialTheme.colorScheme.background)
             ) {
-            val title = when (renderedSubPage) { SubPage.PROXY -> "订阅兼容"; SubPage.THEME -> "主题设置"; SubPage.DNS -> "系统 DNS"; SubPage.RULES -> "自定义规则"; SubPage.ABOUT -> "关于"; SubPage.LIVE_ISLAND -> "灵动岛"; else -> "" }
+            ThemeBackground()
+            val title = when (renderedSubPage) { SubPage.PROXY -> "订阅兼容"; SubPage.THEME -> "主题设置"; SubPage.DNS -> "系统 DNS"; SubPage.RULES -> "自定义规则"; SubPage.ABOUT -> "关于"; SubPage.LIVE_ISLAND -> "灵动岛"; SubPage.AI -> "AI 引擎"; else -> "" }
             ManagerPageScaffold(title, { subPage = SubPage.NONE }) {
-                when (renderedSubPage) { SubPage.PROXY -> ProxySubscriptions(); SubPage.THEME -> ThemePage(); SubPage.DNS -> DnsPage(); SubPage.RULES -> CustomRulesPage(); SubPage.ABOUT -> AboutPage(); SubPage.LIVE_ISLAND -> LiveIslandSettingsPage(); else -> Unit }
+                when (renderedSubPage) { SubPage.PROXY -> ProxySubscriptions(); SubPage.THEME -> ThemePage(); SubPage.DNS -> DnsPage(); SubPage.RULES -> CustomRulesPage(); SubPage.ABOUT -> AboutPage(if (extensionsEnabled) null else ::activateExtensions); SubPage.LIVE_ISLAND -> LiveIslandSettingsPage(); SubPage.AI -> AiPage(); else -> Unit }
             }
             }
         }
-    }
-    networkAlert?.let { message ->
-        AlertDialog(
-            onDismissRequest = {},
-            title = { Text("网络状态异常") },
-            text = { Text(message) },
-            confirmButton = {
-                TextButton(onClick = {
-                    scope.launch {
-                        withContext(Dispatchers.IO) { runCatching { control.execute("network-alert-ack") } }
-                        networkAlert = null
-                    }
-                }) { Text("我知道了") }
-            },
-        )
     }
 }
 
@@ -292,9 +348,9 @@ fun AdGuardManager() {
 private fun ManagerPageScaffold(title: String, onBack: (() -> Unit)? = null, content: @Composable () -> Unit) {
     val theme = LocalThemeSettings.current.value
     if (theme.style == UiStyle.MIUIX) {
-        val blur = theme.blurBars && isRenderEffectSupported()
-        val backdrop = rememberLayerBackdrop()
-        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        val blur = theme.blurBars && supportsBarBlur()
+        val backdrop = rememberLayerBackdrop(theme.blurBars)
+        Box(Modifier.fillMaxSize().background(pageContainerColor(MaterialTheme.colorScheme.background))) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -366,7 +422,7 @@ private fun ManagerPageScaffold(title: String, onBack: (() -> Unit)? = null, con
                     Text(title, style = if (onBack == null) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = if (onBack == null) 8.dp else 4.dp))
                 }
             },
-            containerColor = if (theme.style == UiStyle.MATERIAL) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.background,
+            containerColor = pageContainerColor(if (theme.style == UiStyle.MATERIAL) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.background),
             contentWindowInsets = WindowInsets(0),
         ) { padding -> Box(Modifier.fillMaxSize().padding(padding)) { content() } }
     }
@@ -384,14 +440,14 @@ private fun BlurSurface(
             backdrop = backdrop,
             shape = RoundedCornerShape(0.dp),
             blurRadius = 25f,
-            colors = BlurColors(listOf(BlendColorEntry(MaterialTheme.colorScheme.surface.copy(alpha = .82f))))
+            tint = MaterialTheme.colorScheme.surface.copy(alpha = .82f)
         ) else modifier.background(MaterialTheme.colorScheme.surface)
     ) { content() }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ManagerBottomBar(page: MainPage, onPage: (MainPage) -> Unit, settings: ThemeSettings, backdrop: LayerBackdrop) {
+private fun ManagerBottomBar(page: MainPage, onPage: (MainPage) -> Unit, settings: ThemeSettings, backdrop: LayerBackdrop, touchingBar: MutableState<Boolean>) {
     when (settings.style) {
         UiStyle.DEFAULT -> NavigationBar {
             MainPage.entries.forEach { item -> NavigationBarItem(
@@ -406,23 +462,27 @@ private fun ManagerBottomBar(page: MainPage, onPage: (MainPage) -> Unit, setting
             ) }
         }
         UiStyle.MIUIX -> if (settings.floatingBar) {
-            Box(
-                Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
+            val base = MaterialTheme.colorScheme.background
+            Box(Modifier.fillMaxWidth()) {
+                // Fade only the gesture inset. The glass itself samples the pager.
+                Box(Modifier.matchParentSize()
+                    .padding(top = 76.dp).background(Brush.verticalGradient(listOf(Color.Transparent, base)))
+                    .pointerInput(Unit) { detectTapGestures { } })
                 JellyFloatingBottomBar(
                     selectedIndex = page.ordinal,
+                    onPressChange = { touchingBar.value = it },
                     onSelected = { onPage(MainPage.entries[it]) },
                     tabsCount = MainPage.entries.size,
                     backdrop = backdrop,
                     blurEnabled = settings.blurBars,
+                    modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
                 ) { index, selected ->
                     val item = MainPage.entries[index]
-                    JellyNavigationItem(item.icon, item.label, selected) { }
+                    JellyNavigationItem(item.icon, item.label, selected) { onPage(item) }
                 }
             }
         } else {
-            BlurSurface(backdrop, settings.blurBars && isRenderEffectSupported()) {
+            BlurSurface(backdrop, settings.blurBars && supportsBarBlur()) {
                 top.yukonga.miuix.kmp.basic.NavigationBar(
                     color = if (settings.blurBars) Color.Transparent else MiuixTheme.colorScheme.surface
                 ) {
@@ -439,7 +499,7 @@ private fun ManagerBottomBar(page: MainPage, onPage: (MainPage) -> Unit, setting
 }
 
 @Composable
-private fun OverviewPage() {
+private fun OverviewPage(active: Boolean) {
     val context = LocalContext.current
     val api = remember { ApiClient.getInstance() }
     val control = remember { ModuleControlClient() }
@@ -483,13 +543,17 @@ private fun OverviewPage() {
                 )
             }
         } }
-        var result = fetch()
-        if (result.isFailure) {
-            // 端口可能已被修改，先从控制桥读 AdGuardHome.yaml 的实际端口再重试一次。
-            syncApiPortFromBridge()
-            result = fetch()
+        val result = try {
+            var result = fetch()
+            if (result.isFailure) {
+                // 端口可能已被修改，先从控制桥读 AdGuardHome.yaml 的实际端口再重试一次。
+                syncApiPortFromBridge()
+                result = fetch()
+            }
+            result
+        } finally {
+            refreshing = false
         }
-        refreshing = false
         return result.fold(
             onSuccess = {
                 dashboard = it
@@ -527,7 +591,8 @@ private fun OverviewPage() {
         }.onFailure { message = friendlyError(it) }
         reload()
     }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
         // 进入首页先按 YAML 校准端口，避免首屏先用默认端口空打一次。
         syncApiPortFromBridge()
         // 单一轮询源,与 reload() 共用 refreshDashboard(),避免两个循环同时请求互相覆盖。
@@ -603,7 +668,10 @@ private fun OverviewPage() {
                 }
             }
         }
-        item { SectionLabel("今日概览") }
+        // AGH 的 /control/stats 在 statistics.interval=1d 下返回的是「最近 24 小时」
+        // 的滚动小时桶（桶 23 = 当前小时），不是本地自然日。标题按实际语义写，
+        // 避免跨零点不归零被当成计数错误。
+        item { SectionLabel("最近 24 小时") }
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 StatCard("查询", dashboard.total.toString(), Modifier.weight(1f))
@@ -747,7 +815,7 @@ private fun MiuixOverviewContent(
                 }
             }
         }
-        item { SmallTitle("今日概览") }
+        item { SmallTitle("最近 24 小时") }
         item {
             MiuixCard(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 18.dp)) {
@@ -814,84 +882,119 @@ private fun MiuixOverviewMetric(value: String, label: String, modifier: Modifier
 }
 
 @Composable
-private fun QueryLogPage() {
-    val context = LocalContext.current; val api = remember { ApiClient.getInstance() }; val scope = rememberCoroutineScope()
-    val entries = remember { mutableStateListOf<QueryEntry>() }; var error by remember { mutableStateOf<String?>(null) }
+private fun QueryLogPage(active: Boolean) {
+    val context = LocalContext.current
+    val api = remember { ApiClient.getInstance() }
+    val scope = rememberCoroutineScope()
+    var entries by remember { mutableStateOf(emptyList<QueryEntry>()) }
+    var userRules by remember { mutableStateOf(emptySet<String>()) }
+    var error by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf(false) }
     var ruleDialog by remember { mutableStateOf<QueryEntry?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var savingRule by remember { mutableStateOf(false) }
+
+    fun readRules(): List<String> {
+        val status = api.get("/control/filtering/status")
+        if (status.get("user_rules") == JSONObject.NULL) return emptyList()
+        val array = status.getJSONArray("user_rules")
+        return List(array.length()) { array.getString(it) }
+    }
+
     fun reload() = scope.launch {
-        suspend fun fetch(): Result<List<QueryEntry>> = withContext(Dispatchers.IO) { runCatching {
-            // 状态判定以 reason 为主、核心自己的分类筛选为辅:
-            // 部分版本或迁移后的数据里 reason 可能为空或为历史枚举数字,只靠它会把
-            // 拦截条目误判成"已处理"。这里的四个分类值和核心 WebUI 使用同一套筛选
-            // 依据(response_status=blocked/rewritten/whitelisted/filtered),天然一致。
-            suspend fun categoryKeys(status: String): Set<String> = runCatching {
-                val data = api.get("/control/querylog?limit=100&response_status=$status").optJSONArray("data") ?: JSONArray()
-                buildSet { for (i in 0 until data.length()) data.optJSONObject(i)?.let { add(queryEntryKey(it)) } }
-            }.getOrDefault(emptySet())
-            val blockedKeys = categoryKeys("blocked")
-            val rewrittenKeys = categoryKeys("rewritten")
-            val whitelistKeys = categoryKeys("whitelisted")
-            val filteredKeys = categoryKeys("filtered")
-            val rows = api.get("/control/querylog?limit=100&response_status=all").optJSONArray("data") ?: JSONArray()
-            List(rows.length()) { i -> rows.optJSONObject(i) }.mapNotNull { row -> row?.let {
-                val q = it.optJSONObject("question")
-                val key = queryEntryKey(it)
-                val reason = normalizeQueryReason(it.optString("reason", ""))
-                val known = queryReasonLabel(reason)
-                val byCategory = when {
-                    key in blockedKeys -> "已拦截"
-                    key in rewrittenKeys -> "重写项"
-                    key in whitelistKeys -> "允许项"
-                    key in filteredKeys -> "已拦截"
-                    else -> null
+        if (loading || savingRule) return@launch
+        loading = true
+        suspend fun fetch(): Result<Pair<List<QueryEntry>, Set<String>>> = withContext(Dispatchers.IO) {
+            runCatching {
+                val rows = api.get("/control/querylog?limit=100").optJSONArray("data") ?: JSONArray()
+                val log = List(rows.length()) { rows.optJSONObject(it) }.mapNotNull { row ->
+                    row?.let {
+                        val question = it.optJSONObject("question")
+                        QueryEntry(
+                            domain = question?.optString("name").orEmpty(),
+                            type = question?.optString("type").orEmpty(),
+                            client = it.optString("client", "本机"),
+                            reason = it.optString("reason")
+                        )
+                    }
                 }
-                val status = known ?: byCategory ?: reason.ifEmpty { "已处理" }
-                val blocked = (known != null && known != "重写项" && known != "允许项" && known != "已处理") ||
-                    (known == null && (key in filteredKeys || reason.startsWith("Filtered")))
-                QueryEntry(
-                    domain = q?.optString("name", "未知域名") ?: "未知域名",
-                    type = q?.optString("type", "") ?: "",
-                    client = it.optString("client", "本机"),
-                    blocked = blocked,
-                    status = status,
-                    reason = reason,
-                    rule = it.optString("rule", "")
-                )
-            } }
-        } }
+                log to readRules().mapTo(HashSet()) { it.trim().lowercase() }
+            }
+        }
         var result = fetch()
         if (result.isFailure) {
             syncApiPortFromBridge()
             result = fetch()
         }
-        result.onSuccess { entries.clear(); entries.addAll(it); error = null }.onFailure { error = friendlyError(it) }
+        result.onSuccess { (log, rules) ->
+            entries = log
+            userRules = rules
+            error = null
+        }.onFailure { error = friendlyError(it) }
+        loading = false
     }
-    LaunchedEffect(Unit) { reload() }
+
+    fun saveRule(rule: String, remove: Boolean, success: String) = scope.launch {
+        if (savingRule || loading) return@launch
+        savingRule = true
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val current = readRules()
+                val updated = when {
+                    remove -> current.filterNot { it.trim().equals(rule, ignoreCase = true) }
+                    current.any { it.trim().equals(rule, ignoreCase = true) } -> current
+                    else -> current + rule
+                }
+                if (updated != current) {
+                    api.post("/control/filtering/set_rules", JSONObject().put("rules", JSONArray(updated)))
+                }
+                updated
+            }
+        }
+        result.onSuccess {
+            RulePreloadCache.values = it
+            userRules = withContext(Dispatchers.Default) { it.mapTo(HashSet()) { rule -> rule.trim().lowercase() } }
+            error = null
+            Toast.makeText(context, success, Toast.LENGTH_SHORT).show()
+        }.onFailure { error = friendlyError(it) }
+        savingRule = false
+    }
+
+    val busy = loading || savingRule
+    val normalizedRules = userRules
+    LaunchedEffect(active) { if (active) reload() }
     PageList {
         item { PageTitle("查询日志", "最近 100 条 DNS 请求及处理结果") }
         item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { confirm = true }) { Icon(Icons.Rounded.DeleteSweep, null); Spacer(Modifier.width(8.dp)); Text("清空日志") }
-            OutlinedButton(onClick = { reload() }) { Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.width(8.dp)); Text("刷新") }
+            OutlinedButton(onClick = { confirm = true }, enabled = !busy) { Icon(Icons.Rounded.DeleteSweep, null); Spacer(Modifier.width(8.dp)); Text("清空日志") }
+            OutlinedButton(onClick = { reload() }, enabled = !busy) { Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.width(8.dp)); Text("刷新") }
         } }
         error?.let { item { ErrorText(it) } }
-        if (entries.isEmpty() && error == null) item { ManagerCard("暂无查询记录") }
+        if (entries.isEmpty() && error == null && !loading) item { ManagerCard("暂无查询记录") }
         itemsIndexed(entries) { _, row ->
-            // 修复:不再按当前状态显示"放行"按钮,统一显示"拦截"。
-            // AGH 端 user_rules 本身已对重复项去重,所以重复添加拦截规则不会出错;
-            // 而 allowlist 操作交由过滤规则页 / user_rules 手动管理更安全,
-            // 也避免之前 status 误判时"显示全拦截 + 实际生成放行规则"的 bug。
-            // 逐条状态文案在抓取时已按核心语义判定,与核心查询日志(web UI)一致。
-            val statusText = row.status
-            ManagerCard(row.domain, "$statusText  ${row.type}  ${row.client}") {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    OutlinedButton(
-                        enabled = !row.blocked,
-                        onClick = { ruleDialog = row },
-                    ) {
-                        Icon(Icons.Rounded.Block, null, tint = MaterialTheme.colorScheme.error)
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (row.blocked) statusText else "拦截")
+            val queryType = if (row.reverseLookup) "PTR · 反向 DNS 查询" else row.type
+            val details = listOf(row.status, row.reason, queryType, row.client).filter(String::isNotEmpty)
+            ManagerCard(row.domain.ifBlank { "未知域名" }, details.joinToString("  ")) {
+                if (row.canEditRule) {
+                    val hasException = row.allowRule in normalizedRules
+                    val canAllow = row.blocked || row.blockRule in normalizedRules
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = {
+                                when {
+                                    hasException -> saveRule(row.allowRule, remove = true, "已撤销放行规则")
+                                    canAllow -> saveRule(row.allowRule, remove = false, "已添加放行规则")
+                                    else -> ruleDialog = row
+                                }
+                            },
+                        ) {
+                            Text(when {
+                                hasException -> "撤销放行"
+                                canAllow -> "一键放行"
+                                else -> "拦截"
+                            })
+                        }
                     }
                 }
             }
@@ -901,113 +1004,399 @@ private fun QueryLogPage() {
         confirm = false; scope.launch { withContext(Dispatchers.IO) { runCatching { api.post("/control/querylog_clear", JSONObject()) } }; reload() }
     }
     ruleDialog?.let { row ->
-        val domain = row.domain.trimEnd('.')
-        // 统一只生成拦截规则:`||$domain^$important`。不再支持从这条入口添加放行规则。
-        val rule = "||$domain^\$important"
-        ConfirmDialog("拦截此域名", "确认生成并添加以下拦截规则吗?\n\n$rule", "确认拦截", { ruleDialog = null }) {
+        ConfirmDialog("拦截此域名", "确认生成并添加以下拦截规则吗?\n\n${row.blockRule}", "确认拦截", { ruleDialog = null }) {
             ruleDialog = null
-            scope.launch {
-                val result = withContext(Dispatchers.IO) { runCatching {
-                    val array = api.get("/control/filtering/status").optJSONArray("user_rules") ?: JSONArray()
-                    val current = List(array.length()) { array.optString(it) }.filter(String::isNotBlank)
-                    if (rule !in current) api.post("/control/filtering/set_rules", JSONObject().put("rules", JSONArray(current + rule)))
-                    current + rule
-                } }
-                result.onSuccess {
-                    RulePreloadCache.values = it.distinct()
-                    Toast.makeText(context, "拦截规则已添加", Toast.LENGTH_SHORT).show()
-                    reload()
-                }.onFailure { error = friendlyError(it) }
+            saveRule(row.blockRule, remove = false, "拦截规则已添加")
+        }
+    }
+}
+
+private fun parseFilters(rows: JSONArray): List<FilterEntry> =
+    List(rows.length()) { rows.optJSONObject(it) }.mapNotNull { row ->
+        row?.let {
+            FilterEntry(
+                name = it.optString("name", "未命名订阅"),
+                url = it.optString("url"),
+                rules = it.optInt("rules_count", it.optInt("rules")),
+                id = it.optLong("id"),
+                enabled = it.optBoolean("enabled", true),
+            )
+        }
+    }
+
+@Composable
+private fun FilterListTabs(selected: FilterList, onSelect: (FilterList) -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    val isMiuix = LocalThemeSettings.current.value.style == UiStyle.MIUIX
+    val shape = RoundedCornerShape(16.dp)
+    BoxWithConstraints(
+        Modifier.fillMaxWidth()
+            .background(if (isMiuix) colors.surfaceContainer else MaterialTheme.colorScheme.surfaceContainerHigh, shape)
+            .padding(4.dp),
+    ) {
+        val tabWidth = maxWidth / FilterList.entries.size
+        val indicatorOffset by animateDpAsState(
+            tabWidth * selected.ordinal,
+            tween(250, easing = FastOutSlowInEasing),
+            label = "filter tab position",
+        )
+        Box(
+            Modifier.offset(x = indicatorOffset).width(tabWidth).height(42.dp)
+                .background(if (isMiuix) colors.primaryContainer else MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp))
+        )
+        Row(Modifier.fillMaxWidth().selectableGroup()) {
+            FilterList.entries.forEach { list ->
+                val color by animateColorAsState(
+                    if (isMiuix) {
+                        if (list == selected) colors.onPrimaryContainer else colors.onSurface
+                    } else {
+                        if (list == selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                    },
+                    label = "filter tab text",
+                )
+                Box(
+                    Modifier.weight(1f).height(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .selectable(list == selected, role = Role.Tab, onClick = { onSelect(list) }),
+                    contentAlignment = Alignment.Center,
+                ) { Text(list.label, color = color, style = MaterialTheme.typography.labelLarge) }
             }
         }
     }
 }
 
+private data class DnsApp(val uid: Int, val pkg: String, val label: String, val system: Boolean) {
+    val key get() = "$uid:$pkg"
+}
+
+@Suppress("DEPRECATION")
+private fun dnsApps(context: android.content.Context, profiles: String): List<DnsApp> {
+    val pm = context.packageManager
+    val local = pm.getInstalledApplications(0).associateBy { it.packageName }
+    val systemKeys = profiles.lineSequence().filter { it.startsWith("sys ") }.map { it.removePrefix("sys ") }.toSet()
+    val identities = local.values.map { it.uid to it.packageName } + profiles.lineSequence().map { it.removePrefix("sys ") }.mapNotNull {
+        val id = it.substringBefore(':').toIntOrNull() ?: return@mapNotNull null
+        id to it.substringAfter(':')
+    }.toList()
+    return identities.distinct().filter { it.first % 100000 in 10000..19999 }.map { (uid, pkg) ->
+        val info = local[pkg]
+        DnsApp(uid, pkg, info?.let { pm.getApplicationLabel(it).toString() } ?: pkg,
+            "$uid:$pkg" in systemKeys || (info != null && (info.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0))
+    }.sortedBy { it.label.lowercase() }
+}
+
 @Composable
-private fun FiltersPage() {
-    val context = LocalContext.current; val api = remember { ApiClient.getInstance() }; val scope = rememberCoroutineScope(); val filters = remember { mutableStateListOf<FilterEntry>() }
+private fun ApplicationAllowList(active: Boolean, onSelect: (FilterList) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var apps by remember { mutableStateOf(emptyList<DnsApp>()) }
+    var allowed by remember { mutableStateOf(emptySet<String>()) }
+    var mode by remember { mutableStateOf("") }
+    var search by rememberSaveable { mutableStateOf("") }
+    var system by rememberSaveable { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var confirm by remember { mutableStateOf<DnsApp?>(null) }
+    fun refresh(change: DnsApp? = null, enable: Boolean = false) {
+        if (busy) return
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val client = ModuleControlClient()
+                    val data = if (change == null) client.execute("apps-get")
+                        else client.execute(if (enable) "apps-add" else "apps-remove", change.key)
+                    if (data.code == 64) throw IOException("请先安装配套的 beta6 模块并重启手机")
+                    requireControlSuccess(data)
+                    val rows = if (change == null) dnsApps(context, requireControlSuccess(client.execute("apps-profiles")).output) else null
+                    data.output.trim().lines() to rows
+                }
+                result.second?.let { apps = it }
+                mode = result.first.first()
+                allowed = result.first.drop(1).filter { ':' in it }.toSet()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                error = friendlyError(e)
+            } finally { busy = false }
+        }
+    }
+    if (active) LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh() }
+    val groups = remember(apps) { apps.groupBy { it.uid } }
+    val selected = remember(allowed) { allowed.mapNotNull { it.substringBefore(':').toIntOrNull() }.toSet() }
+    val visible = remember(apps, selected, search, system) {
+        apps.filter { (system || !it.system || it.uid in selected) &&
+            (it.pkg.contains(search.trim(), true) || it.label.contains(search.trim(), true) || it.uid.toString() == search.trim()) }
+            .sortedByDescending { it.uid in selected }
+    }
+    PageList {
+        item { FilterListTabs(FilterList.APPS, onSelect) }
+        item {
+            ManagerCard("应用白名单 · ${selected.size} 组", when (mode) {
+                "active" -> "已启用。选中应用的普通 DNS 查询使用网络原有的 DNS。"
+                "paused" -> "白名单已保存，当前网络或系统不支持分流，暂时按原规则过滤。"
+                "stopped" -> "服务已停止，白名单将在启动后应用。"
+                else -> "选中的应用跳过 DNS 过滤。共享 UID 的应用会一起切换。"
+            }) {
+                Text("代理代发、应用自带加密 DNS 和已有缓存可能影响结果。请勿放行代发 DNS 的代理应用。", style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(search, { search = it }, modifier = Modifier.fillMaxWidth(),
+                    label = { Text("搜索应用、包名或 UID") }, singleLine = true)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("显示系统应用", Modifier.weight(1f))
+                    Switch(system, { system = it })
+                    TextButton(onClick = { refresh() }, enabled = !busy) { Text("刷新") }
+                }
+            }
+        }
+        if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        error?.let { item { ErrorText(it) } }
+        if (visible.isEmpty() && !busy && error == null) item { SectionLabel("没有匹配的应用") }
+        items(visible, key = { it.key }) { app ->
+            val checked = app.uid in selected
+            val group = groups[app.uid].orEmpty()
+            Card(colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, app.key) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching { context.packageManager.getApplicationIcon(app.pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+                        }
+                    }
+                    if (image != null) androidx.compose.foundation.Image(image!!, null, Modifier.size(38.dp))
+                    else Icon(Icons.Rounded.Apps, null, Modifier.size(38.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(app.pkg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("UID ${app.uid}" + (if (app.uid >= 100000) " · 用户 ${app.uid / 100000}" else "") +
+                            (if (group.size > 1) " · 共享 ${group.size} 个应用" else ""), style = MaterialTheme.typography.labelSmall)
+                    }
+                    Switch(checked, { on ->
+                        if (on && group.size > 1) confirm = app else refresh(app, on)
+                    }, enabled = !busy && error == null)
+                }
+            }
+        }
+    }
+    confirm?.let { app ->
+        AlertDialog(onDismissRequest = { confirm = null }, title = { Text("一起放行共享 UID 的应用？") },
+            text = { Text(groups[app.uid].orEmpty().joinToString("\n") { it.label }) },
+            confirmButton = { TextButton(onClick = { confirm = null; refresh(app, true) }) { Text("一起放行") } },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
+    }
+}
+
+@Composable
+private fun FiltersPage(active: Boolean) {
+    val context = LocalContext.current
+    val api = remember { ApiClient.getInstance() }
+    val scope = rememberCoroutineScope()
     val snapshot = remember { context.getSharedPreferences(FILTER_SNAPSHOT_PREFS, 0) }
-    var error by remember { mutableStateOf<String?>(null) }; var adding by remember { mutableStateOf(false) }
-    var operationMessage by remember { mutableStateOf<String?>(null) }; var busy by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf("") }; var url by remember { mutableStateOf("") }; var deleting by remember { mutableStateOf<FilterEntry?>(null) }
-    var confirmRefresh by remember { mutableStateOf(false) }
-    fun reload() = scope.launch {
-        suspend fun fetch(): Result<List<FilterEntry>> = withContext(Dispatchers.IO) { runCatching {
-            val rows = api.get("/control/filtering/status").optJSONArray("filters") ?: JSONArray()
-            List(rows.length()) { i -> rows.optJSONObject(i) }.mapNotNull { it?.let { row -> FilterEntry(row.optString("name", "未命名订阅"), row.optString("url"), row.optInt("rules_count"), row.optBoolean("enabled", true)) } }
-        } }
+    var selected by rememberSaveable { mutableStateOf(FilterList.BLOCK) }
+    if (selected == FilterList.APPS) {
+        ApplicationAllowList(active) { selected = it }
+        return
+    }
+    var filters by remember {
+        mutableStateOf(mapOf(FilterList.BLOCK to DEFAULT_FILTERS, FilterList.ALLOW to emptyList()))
+    }
+    var cacheRead by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var connected by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var editList by remember { mutableStateOf<FilterList?>(null) }
+    var editing by remember { mutableStateOf<FilterEntry?>(null) }
+    var deleting by remember { mutableStateOf<Pair<FilterList, FilterEntry>?>(null) }
+    var refreshing by remember { mutableStateOf<FilterList?>(null) }
+    var name by remember { mutableStateOf(TextFieldValue("")) }
+    var url by remember { mutableStateOf(TextFieldValue("")) }
+    var editError by remember { mutableStateOf<String?>(null) }
+
+    suspend fun load() {
+        if (!cacheRead) {
+            filters = withContext(Dispatchers.IO) {
+                FilterList.entries.filterNot { it == FilterList.APPS }.associateWith { list ->
+                    val cached = snapshot.getString(list.key, null)
+                    cached?.let { runCatching { parseFilters(JSONArray(it)) }.getOrNull() }
+                        ?: if (list == FilterList.BLOCK) DEFAULT_FILTERS else emptyList()
+                }
+            }
+            cacheRead = true
+        }
+        suspend fun fetch() = withContext(Dispatchers.IO) {
+            runCatching {
+                val status = api.get("/control/filtering/status")
+                val editor = snapshot.edit()
+                FilterList.entries.filterNot { it == FilterList.APPS }.associateWith { list ->
+                    val rows = status.optJSONArray(list.key) ?: JSONArray()
+                    editor.putString(list.key, rows.toString())
+                    parseFilters(rows)
+                }.also { editor.apply() }
+            }
+        }
         var result = fetch()
         if (result.isFailure) {
             syncApiPortFromBridge()
             result = fetch()
         }
         result.onSuccess {
-            filters.clear(); filters.addAll(it); error = null
-            snapshot.edit().putString("filters", JSONArray(it.map { row -> JSONObject().put("name", row.name).put("url", row.url).put("rules", row.rules).put("enabled", row.enabled) }).toString()).apply()
-        }.onFailure { error = friendlyError(it) }
+            filters = it
+            connected = true
+        }.onFailure {
+            connected = false
+            error = friendlyError(it)
+        }
     }
-    fun post(path: String, body: JSONObject, progress: String = "正在保存…", success: String = "保存完成") = scope.launch {
+
+    fun reload() = scope.launch {
         if (busy) return@launch
-        busy = true; operationMessage = progress; error = null
-        val result = withContext(Dispatchers.IO) { runCatching {
-            if (path.endsWith("/set_url") && body.optJSONObject("data")?.optBoolean("enabled") == true) {
-                val seeded = ModuleControlClient().execute("filter-seed")
-                if (seeded.code != 0 && !(seeded.code == 64 && seeded.output.contains("unsupported control action", true))) {
-                    requireControlSuccess(seeded)
+        busy = true
+        error = null
+        load()
+        busy = false
+    }
+
+    fun post(list: FilterList, path: String, body: JSONObject, success: String, seed: Boolean = false) = scope.launch {
+        if (busy || !connected) return@launch
+        busy = true
+        error = null
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                if (seed) {
+                    val seeded = ModuleControlClient().execute("filter-seed")
+                    if (seeded.code != 0 && !(seeded.code == 64 && seeded.output.contains("unsupported control action", true))) {
+                        if (seeded.output.contains("filter-cache-failed")) error("内置离线规则缓存初始化失败，请检查模块文件和剩余空间")
+                        requireControlSuccess(seeded)
+                    }
+                }
+                api.post("/control/filtering/$path", body.put("whitelist", list.whitelist))
+            }
+        }
+        result.onSuccess {
+            Toast.makeText(context, success, Toast.LENGTH_SHORT).show()
+            load()
+        }.onFailure { error = friendlyError(it) }
+        busy = false
+    }
+
+    fun edit(list: FilterList, filter: FilterEntry? = null) {
+        editing = filter
+        name = TextFieldValue(filter?.name.orEmpty())
+        url = TextFieldValue(filter?.url.orEmpty())
+        editError = null
+        editList = list
+    }
+
+    fun setSubscription(list: FilterList, filter: FilterEntry, name: String, url: String, enabled: Boolean) {
+        val data = JSONObject().put("name", name).put("url", url).put("enabled", enabled)
+        post(list, "set_url", JSONObject().put("url", filter.url).put("data", data),
+            "订阅已保存", seed = enabled && !filter.enabled && filter.id in setOf(1721861844L, 1721861846L, 1735560833L, 1735560834L))
+    }
+
+    if (active) LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { reload() }
+    val currentList = selected
+    val visibleFilters = filters.getValue(currentList)
+    PageList {
+        item { FilterListTabs(currentList) { selected = it } }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(onClick = { edit(currentList) }, enabled = connected && !busy) {
+                    Icon(Icons.Rounded.Add, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("添加订阅")
+                }
+                OutlinedButton(onClick = { refreshing = currentList }, enabled = connected && !busy) { Text("更新列表") }
+                if (!connected && !busy) TextButton(onClick = { reload() }) { Text("重试") }
+            }
+        }
+        if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        error?.let { item { ErrorText(it) } }
+        if (visibleFilters.isEmpty() && !busy) item { ManagerCard("暂无${currentList.label}订阅") }
+        items(visibleFilters, key = { "${currentList.key}:${it.url}" }) { filter ->
+            Box(Modifier.animateItem()) {
+                ManagerCard(filter.name, "${filter.rules} 条规则\n${filter.url}") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("启用", Modifier.weight(1f))
+                        Switch(
+                            checked = filter.enabled,
+                            onCheckedChange = { setSubscription(currentList, filter, filter.name, filter.url, it) },
+                            enabled = connected && !busy,
+                        )
+                        IconButton(onClick = { edit(currentList, filter) }, enabled = connected && !busy) {
+                            Icon(Icons.Rounded.Edit, "编辑订阅")
+                        }
+                        IconButton(onClick = { deleting = currentList to filter }, enabled = connected && !busy) {
+                            Icon(Icons.Rounded.Delete, "删除订阅")
+                        }
+                    }
                 }
             }
-            api.post(path, body)
-        } }
-        result.onSuccess { operationMessage = success }.onFailure { error = friendlyError(it); operationMessage = error }
-        Toast.makeText(context, operationMessage, Toast.LENGTH_SHORT).show()
-        busy = false; reload()
+        }
     }
-    LaunchedEffect(Unit) {
-        val cached = runCatching { JSONArray(snapshot.getString("filters", "[]")) }.getOrNull()?.let { rows ->
-            List(rows.length()) { i -> rows.optJSONObject(i) }.mapNotNull { row -> row?.let { FilterEntry(it.optString("name"), it.optString("url"), it.optInt("rules"), it.optBoolean("enabled", true)) } }
-        }.orEmpty()
-        if (filters.isEmpty()) filters.addAll(cached.ifEmpty { DEFAULT_FILTERS })
-        reload()
-    }
-    PageList {
-        item { PageTitle("过滤规则", "管理 AdGuard Home 过滤订阅") }
-        item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { adding = true }, enabled = !busy) { Icon(Icons.Rounded.Add, null); Spacer(Modifier.width(6.dp)); Text("添加订阅") }
-            OutlinedButton(
-                onClick = { confirmRefresh = true },
-                enabled = !busy,
-            ) { if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text("更新全部") }
-        } }
-        operationMessage?.let { item { OperationMessage(it, error != null) } }
-        error?.let { item { ErrorText(it) } }
-        itemsIndexed(filters) { _, filter -> ManagerCard(filter.name, "${filter.rules} 条规则\n${filter.url}") {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("启用", Modifier.weight(1f)); Switch(filter.enabled, { enabled -> post("/control/filtering/set_url", JSONObject().put("url", filter.url).put("data", JSONObject().put("enabled", enabled).put("name", filter.name).put("url", filter.url)), "正在保存过滤状态…", "过滤状态已保存") }, enabled = !busy)
-                IconButton(onClick = { deleting = filter }) { Icon(Icons.Rounded.Delete, "删除") }
+
+    editList?.let { list ->
+        val current = editing
+        val title = if (current == null) "添加${list.label}订阅" else "编辑${list.label}订阅"
+        val save = {
+            val address = url.text.trim()
+            if (address.isEmpty() || (address != current?.url && !validUrl(address))) {
+                editError = "请输入有效的 HTTP 或 HTTPS 链接"
+            } else {
+                val label = name.text.trim().ifBlank { address }
+                if (current == null) {
+                    post(list, "add_url", JSONObject().put("name", label).put("url", address), "订阅已添加")
+                } else {
+                    setSubscription(list, current, label, address, current.enabled)
+                }
+                editList = null
             }
-        } }
+        }
+        if (LocalThemeSettings.current.value.style == UiStyle.MIUIX) {
+            WindowDialog(show = true, title = title, onDismissRequest = { editList = null }) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MiuixTextField(name, { name = it }, Modifier.fillMaxWidth(), label = "名称", singleLine = true)
+                    MiuixTextField(url, { url = it; editError = null }, Modifier.fillMaxWidth(), label = "HTTP(S) 链接", singleLine = true)
+                    editError?.let { ErrorText(it) }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        MiuixTextButton("取消", onClick = { editList = null })
+                        MiuixTextButton("保存", onClick = save, colors = MiuixButtonDefaults.textButtonColorsPrimary())
+                    }
+                }
+            }
+        } else {
+            AlertDialog(
+                onDismissRequest = { editList = null },
+                title = { Text(title) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(name, { name = it }, label = { Text("名称") }, singleLine = true)
+                        OutlinedTextField(url, { url = it; editError = null }, label = { Text("HTTP(S) 链接") }, singleLine = true)
+                        editError?.let { ErrorText(it) }
+                    }
+                },
+                confirmButton = { TextButton(onClick = save) { Text("保存") } },
+                dismissButton = { TextButton(onClick = { editList = null }) { Text("取消") } },
+            )
+        }
     }
-    if (adding) AlertDialog(onDismissRequest = { adding = false }, title = { Text("添加过滤订阅") }, text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(name, { name = it }, label = { Text("名称") }); OutlinedTextField(url, { url = it }, label = { Text("HTTP(S) 链接") })
-    } }, confirmButton = { TextButton(onClick = {
-        if (validUrl(url)) { post("/control/filtering/add_url", JSONObject().put("name", name.ifBlank { url }).put("url", url.trim()).put("whitelist", false), "正在添加过滤订阅…", "过滤订阅已添加"); adding = false; name = ""; url = "" } else error = "请输入有效的 HTTP 或 HTTPS 链接"
-    }) { Text("添加") } }, dismissButton = { TextButton(onClick = { adding = false }) { Text("取消") } })
-    deleting?.let { filter -> ConfirmDialog("删除过滤订阅", "确定删除“${filter.name}”吗？", "确认删除", { deleting = null }) {
-        post("/control/filtering/remove_url", JSONObject().put("url", filter.url).put("whitelist", false), "正在删除过滤订阅…", "过滤订阅已删除"); deleting = null
-    } }
-    if (confirmRefresh) ConfirmDialog("更新全部过滤器", "确定立即拉取全部过滤订阅吗？联网更新需要一段时间。", "确认更新", { confirmRefresh = false }) {
-        confirmRefresh = false
-        post("/control/filtering/refresh", JSONObject().put("whitelist", false), "正在更新全部过滤规则…", "全部过滤规则已更新")
+    deleting?.let { (list, filter) ->
+        ConfirmDialog("删除订阅", "从${list.label}删除“${filter.name}”？", "删除", { deleting = null }) {
+            post(list, "remove_url", JSONObject().put("url", filter.url), "订阅已删除")
+            deleting = null
+        }
+    }
+    refreshing?.let { list ->
+        ConfirmDialog("更新${list.label}", "立即重新检查此列表的订阅更新？", "更新", { refreshing = null }) {
+            post(list, "refresh", JSONObject(), "${list.label}已检查更新")
+            refreshing = null
+        }
     }
 }
 
 @Composable
-private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: () -> Unit, openRules: () -> Unit, openAbout: () -> Unit, openLiveIsland: () -> Unit) {
+private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: () -> Unit, openRules: () -> Unit, openAbout: () -> Unit, openLiveIsland: () -> Unit, openAi: (() -> Unit)?) {
     val context = LocalContext.current; val theme = LocalThemeSettings.current; val api = remember { ApiClient.getInstance() }; val control = remember { ModuleControlClient() }
     val scope = rememberCoroutineScope(); var message by remember { mutableStateOf<String?>(null) }; var taskFailed by remember { mutableStateOf(false) }; var busy by remember { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<ConfirmKind?>(null) }
-    var resetStatsConfirm by remember { mutableStateOf(false) }
-    var resetCountdown by remember { mutableIntStateOf(20) }
     var portDialog by remember { mutableStateOf(false) }
     var portValue by remember { mutableStateOf(TextFieldValue("")) }
     var portError by remember { mutableStateOf<String?>(null) }
@@ -1015,16 +1404,6 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
         portValue = TextFieldValue(api.getPort().toString())
         portError = null
         portDialog = true
-    }
-    // 重置统计的二级确认：20 秒倒计时结束后才允许点击清除。
-    LaunchedEffect(resetStatsConfirm) {
-        if (resetStatsConfirm) {
-            resetCountdown = 20
-            while (resetCountdown > 0) {
-                delay(1000)
-                resetCountdown--
-            }
-        }
     }
     LaunchedEffect(Unit) {
         if (RulePreloadCache.values == null) withContext(Dispatchers.IO) {
@@ -1049,7 +1428,6 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
         busy = false
         if (result.isSuccess) syncApiPortFromBridge()
     }
-    fun resetStats() = task("正在重置统计…", "统计已重置") { api.post("/control/stats_reset", JSONObject()) }
     if (theme.value.style == UiStyle.MIUIX) {
         MiuixSettingsContent(
             openProxy = openProxy,
@@ -1058,6 +1436,8 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
             openRules = openRules,
             openAbout = openAbout,
             openLiveIsland = openLiveIsland,
+            openAi = openAi,
+            openCore = { context.startActivity(Intent(context, CoreConsoleActivity::class.java)) },
             predictiveBack = theme.value.predictiveBack,
             onPredictiveBack = {
                 theme.value = theme.value.copy(predictiveBack = it)
@@ -1067,7 +1447,6 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
             openPort = { openPortDialog() },
             requestUpdateFilters = { if (!busy) confirmAction = ConfirmKind.UPDATE_FILTERS },
             requestClearCache = { if (!busy) confirmAction = ConfirmKind.CLEAR_CACHE },
-            requestResetStats = { if (!busy) resetStatsConfirm = true },
             requestRestart = { if (!busy) confirmAction = ConfirmKind.RESTART },
             requestClearLogs = { if (!busy) confirmAction = ConfirmKind.CLEAR_LOGS },
             requestRecover = { if (!busy) confirmAction = ConfirmKind.RECOVER },
@@ -1076,23 +1455,24 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
         )
     } else {
         PageList {
+        if (openAi != null) item { EntryCard("AI 引擎", "抓取广告规则、排查故障并生成复现报告", openAi) }
+        item { EntryCard("核心管理", "打开 AdGuard Home 自带的完整管理界面。") {
+            context.startActivity(Intent(context, CoreConsoleActivity::class.java))
+        } }
         item { EntryCard("订阅兼容", "管理多个代理订阅链接，支持单条编辑和删除。", openProxy) }
-        item { EntryCard("主题", "默认、Miuix 与 Material，支持暗色和 Monet。", openTheme) }
+        item { EntryCard("主题", "混合、Miuix 与 Material，支持暗色和自定义配色。", openTheme) }
         item { EntryCard("灵动岛", "ColorOS / 澎湃 OS 顶部胶囊，实时显示过滤状态。", openLiveIsland) }
         item { EntryCard("自定义规则", "逐条新建、编辑、排序和删除过滤规则。", openRules) }
-        item { SwitchCard("预测性返回手势", "Android 14 及以上启用系统预测性返回动画。", theme.value.predictiveBack) {
+        if (android.os.Build.VERSION.SDK_INT >= 34) item { SwitchCard("预测性返回手势", "Android 14 及以上启用系统预测性返回动画。", theme.value.predictiveBack) {
             theme.value = theme.value.copy(predictiveBack = it); saveTheme(context, theme.value)
         } }
         item { ManagerCard("管理端口", "当前 ${api.getPort()}。修改后自动重启 AdGuard Home 生效。") {
             TextButton(onClick = { openPortDialog() }, enabled = !busy) { Text("修改端口"); Icon(Icons.Rounded.ChevronRight, null) }
         } }
-        item { ManagerCard("过滤与缓存", "更新过滤器、清除缓存或重置统计数据。") {
+        item { ManagerCard("过滤与缓存", "更新过滤器或清除 AdGuard Home DNS 缓存。") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { confirmAction = ConfirmKind.UPDATE_FILTERS }, enabled = !busy) { Text("更新过滤器") }
+                OutlinedButton(onClick = { confirmAction = ConfirmKind.UPDATE_FILTERS }, enabled = !busy) { Text("更新拦截列表") }
                 OutlinedButton(onClick = { confirmAction = ConfirmKind.CLEAR_CACHE }, enabled = !busy) { Text("清除缓存") }
-            }
-            OutlinedButton(onClick = { if (!busy) resetStatsConfirm = true }, enabled = !busy) {
-                Icon(Icons.Rounded.QueryStats, null); Spacer(Modifier.width(6.dp)); Text("重置统计")
             }
         } }
         item { ManagerCard("模块日志", "日志集中保存在 /data/adb/agh/logs，并会自动限长。") {
@@ -1112,7 +1492,7 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
     }
     confirmAction?.let { action ->
         val (title, text, confirm) = when (action) {
-            ConfirmKind.UPDATE_FILTERS -> Triple("更新过滤器", "确定立即拉取全部过滤订阅吗？联网更新需要一段时间。", "确认更新")
+            ConfirmKind.UPDATE_FILTERS -> Triple("更新拦截列表", "确定立即检查拦截订阅的更新吗？", "确认更新")
             ConfirmKind.CLEAR_CACHE -> Triple("清除 DNS 缓存", "确定清空 AdGuard Home 的 DNS 查询缓存吗？", "确认清除")
             ConfirmKind.CLEAR_LOGS -> Triple("清理模块日志", "确定清空模块控制日志吗？此操作不可撤销。", "确认清理")
             ConfirmKind.RESTART -> Triple("重启模块", "确定重启 AdGuard Home 模块吗？DNS 过滤会短暂中断。", "确认重启")
@@ -1121,24 +1501,12 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
         ConfirmDialog(title, text, confirm, { confirmAction = null }) {
             confirmAction = null
             when (action) {
-                ConfirmKind.UPDATE_FILTERS -> task("正在更新过滤器…", "过滤器更新完成") { api.post("/control/filtering/refresh", JSONObject().put("whitelist", false)) }
+                ConfirmKind.UPDATE_FILTERS -> task("正在更新拦截列表…", "拦截列表已检查更新") { api.post("/control/filtering/refresh", JSONObject().put("whitelist", false)) }
                 ConfirmKind.CLEAR_CACHE -> task("正在清除 DNS 缓存…", "DNS 缓存已清除") { api.post("/control/cache_clear", JSONObject()) }
                 ConfirmKind.CLEAR_LOGS -> task("正在清理日志…", "模块日志已清理") { val result = control.execute("logs-clean"); check(result.code == 0) { result.output } }
                 ConfirmKind.RESTART -> task("正在重启模块…", "模块重启完成") { val result = control.execute("restart"); check(result.code == 0) { result.output } }
                 ConfirmKind.RECOVER -> task("正在恢复系统网络…", "系统网络已恢复") { val result = control.execute("recover"); check(result.code == 0) { result.output } }
             }
-        }
-    }
-    if (resetStatsConfirm) {
-        ConfirmDialog(
-            "重置统计",
-            "将清零查询与拦截计数，不影响过滤规则。确认按钮将在 20 秒倒计时结束后可用。",
-            if (resetCountdown > 0) "清除 (${resetCountdown}s)" else "清除",
-            { resetStatsConfirm = false },
-            confirmEnabled = resetCountdown <= 0,
-        ) {
-            resetStatsConfirm = false
-            resetStats()
         }
     }
     fun applyPort() {
@@ -1239,13 +1607,14 @@ private fun MiuixSettingsContent(
     openRules: () -> Unit,
     openAbout: () -> Unit,
     openLiveIsland: () -> Unit,
+    openAi: (() -> Unit)?,
+    openCore: () -> Unit,
     predictiveBack: Boolean,
     onPredictiveBack: (Boolean) -> Unit,
     port: Int,
     openPort: () -> Unit,
     requestUpdateFilters: () -> Unit,
     requestClearCache: () -> Unit,
-    requestResetStats: () -> Unit,
     requestRestart: () -> Unit,
     requestClearLogs: () -> Unit,
     requestRecover: () -> Unit,
@@ -1262,13 +1631,23 @@ private fun MiuixSettingsContent(
     ) {
         item {
             MiuixCard(Modifier.fillMaxWidth()) {
+                if (openAi != null) ArrowPreference(
+                    title = "AI 引擎", summary = "规则抓取与故障排查",
+                    startAction = { MiuixIcon(Icons.Rounded.AutoAwesome, null, Modifier.padding(end = 6.dp)) },
+                    onClick = openAi,
+                )
+                ArrowPreference(
+                    title = "核心管理", summary = "DNS 设置、重写、客户端与其他核心功能",
+                    startAction = { MiuixIcon(Icons.Rounded.AdminPanelSettings, null, Modifier.padding(end = 6.dp)) },
+                    onClick = openCore,
+                )
                 ArrowPreference(
                     title = "订阅兼容", summary = "管理多个代理订阅链接",
                     startAction = { MiuixIcon(Icons.Rounded.Link, null, Modifier.padding(end = 6.dp)) },
                     onClick = openProxy,
                 )
                 ArrowPreference(
-                    title = "主题", summary = "Miuix 外观、暗色、Monet 与模糊效果",
+                    title = "主题", summary = "Miuix 外观、暗色与液态玻璃底栏",
                     startAction = { MiuixIcon(Icons.Rounded.Palette, null, Modifier.padding(end = 6.dp)) },
                     onClick = openTheme,
                 )
@@ -1289,7 +1668,7 @@ private fun MiuixSettingsContent(
                 )
             }
         }
-        item {
+        if (android.os.Build.VERSION.SDK_INT >= 34) item {
             MiuixCard(Modifier.fillMaxWidth()) {
                 SwitchPreference(
                     title = "预测性返回手势", summary = "Android 14 及以上启用系统返回动画",
@@ -1301,16 +1680,12 @@ private fun MiuixSettingsContent(
         item {
             MiuixCard(Modifier.fillMaxWidth()) {
                 ArrowPreference(
-                    title = "更新过滤器", summary = "立即拉取全部过滤订阅",
+                    title = "更新拦截列表", summary = "检查拦截订阅更新",
                     startAction = { MiuixIcon(Icons.Rounded.Sync, null, Modifier.padding(end = 6.dp)) }, onClick = requestUpdateFilters,
                 )
                 ArrowPreference(
                     title = "清除 DNS 缓存", summary = "清空 AdGuard Home 查询缓存",
                     startAction = { MiuixIcon(Icons.Rounded.DeleteSweep, null, Modifier.padding(end = 6.dp)) }, onClick = requestClearCache,
-                )
-                ArrowPreference(
-                    title = "重置统计", summary = "清零查询与拦截计数",
-                    startAction = { MiuixIcon(Icons.Rounded.QueryStats, null, Modifier.padding(end = 6.dp)) }, onClick = requestResetStats,
                 )
             }
         }
@@ -1349,13 +1724,123 @@ private fun MiuixSettingsContent(
 @Composable
 private fun ThemePage() {
     val context = LocalContext.current; val state = LocalThemeSettings.current; val value = state.value
+    val scope = rememberCoroutineScope()
     var accentText by remember(value.accent) { mutableStateOf("#%08X".format(value.accent.toInt())) }
-    fun update(next: ThemeSettings) {
-        state.value = next
-        saveTheme(context, next)
+    // 拖动滑块时只更新内存状态做实时预览,松手才落盘。saveTheme 内含反射,
+    // 每帧调用会明显掉帧;落盘推迟到 onValueChangeFinished。
+    fun setLive(next: ThemeSettings) { state.value = next }
+    fun commit() { saveTheme(context, state.value) }
+    fun update(next: ThemeSettings) { setLive(next); commit() }
+    fun grant(uri: Uri) {
+        // ACTION_OPEN_DOCUMENT 返回的 URI 可取持久读权限,避免异步复制/解码期间授权被回收。
+        try {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Throwable) { }
+    }
+    fun onMediaPicked(uri: Uri, video: Boolean) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                if (video) saveThemeVideo(context, uri) else saveThemeBackground(context, uri)
+            }
+            if (ok) {
+                val current = state.value
+                update(current.copy(
+                    backgroundEnabled = true,
+                    backgroundVideo = video,
+                    backgroundRevision = current.backgroundRevision + 1,
+                    backgroundScale = 1f,
+                    backgroundOffsetX = 0f,
+                    backgroundOffsetY = 0f,
+                ))
+            } else {
+                Toast.makeText(
+                    context,
+                    if (video) "视频读取失败" else "背景图片读取失败",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        grant(uri)
+        onMediaPicked(uri, false)
+    }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        grant(uri)
+        onMediaPicked(uri, true)
     }
     PageList {
         item { PageTitle("主题风格", "界面变更会立即应用") }
+        item {
+            ManagerCard(
+                "自定义背景",
+                "可选图片或 MP4 动态壁纸。百分比越高越不透明；缩放与位置用于选取画面显示区域（等比裁切，不拉伸变形）。视频在应用退到后台时自动暂停。",
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { imagePicker.launch(arrayOf("image/*")) }) { Text("选择图片") }
+                    Button(onClick = { videoPicker.launch(arrayOf("video/*")) }) { Text("选择视频") }
+                }
+                if (value.backgroundEnabled) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(onClick = { update(state.value.copy(backgroundEnabled = false)) }) { Text("清除背景") }
+                        Text(
+                            "当前：${if (value.backgroundVideo) "动态视频" else "静态图片"}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+                Text("背景透明度  ${value.backgroundAlpha}%", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = value.backgroundAlpha.toFloat(),
+                    onValueChange = { setLive(state.value.copy(backgroundAlpha = it.roundToInt().coerceIn(0, 100))) },
+                    onValueChangeFinished = { commit() },
+                    valueRange = 0f..100f,
+                    steps = 99,
+                )
+                Text("功能区块透明度  ${value.blockAlpha}%", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = value.blockAlpha.toFloat(),
+                    onValueChange = { setLive(state.value.copy(blockAlpha = it.roundToInt().coerceIn(0, 100))) },
+                    onValueChangeFinished = { commit() },
+                    valueRange = 0f..100f,
+                    steps = 99,
+                )
+                Text("画面缩放  ${(value.backgroundScale * 100).roundToInt()}%  (可缩小 / 放大)", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = value.backgroundScale,
+                    onValueChange = { setLive(state.value.copy(backgroundScale = (it * 100).roundToInt() / 100f)) },
+                    onValueChangeFinished = { commit() },
+                    valueRange = 0.5f..3f,
+                    steps = 24,
+                )
+                Text(
+                    "默认等比铺满：横屏视频在竖屏上只裁左右；把画面缩放拉到 100% 以上，两个方向都能框选。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text("水平位置  ${(value.backgroundOffsetX * 100).roundToInt()}", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = value.backgroundOffsetX,
+                    onValueChange = { setLive(state.value.copy(backgroundOffsetX = (it * 100).roundToInt() / 100f)) },
+                    onValueChangeFinished = { commit() },
+                    valueRange = -1f..1f,
+                    steps = 19,
+                )
+                Text("垂直位置  ${(value.backgroundOffsetY * 100).roundToInt()}", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = value.backgroundOffsetY,
+                    onValueChange = { setLive(state.value.copy(backgroundOffsetY = (it * 100).roundToInt() / 100f)) },
+                    onValueChangeFinished = { commit() },
+                    valueRange = -1f..1f,
+                    steps = 19,
+                )
+            }
+        }
         item { ManagerCard("内置主题") { SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             UiStyle.entries.forEachIndexed { index, style -> SegmentedButton(
                 selected = value.style == style, onClick = { update(value.copy(style = style)) },
@@ -1364,9 +1849,9 @@ private fun ThemePage() {
             ) }
         } } }
         item { SwitchCard("暗色模式", "使用完整暗色配色。", value.dark) { update(value.copy(dark = it)) } }
-        item { SwitchCard("Monet 动态颜色", "关闭时使用固定的默认强调色。", value.monet) { update(value.copy(monet = it)) } }
+        if (android.os.Build.VERSION.SDK_INT >= 31) item { SwitchCard("Monet 动态颜色", "关闭时使用固定的默认强调色。", value.monet) { update(value.copy(monet = it)) } }
         item {
-            ManagerCard("自定义强调色", "关闭 Monet 时覆盖混合、Material 和 Miuix 的主色调。") {
+            ManagerCard("自定义强调色", "设置混合、Material 和 Miuix 的主题色。") {
                 OutlinedTextField(
                     value = accentText,
                     onValueChange = { text ->
@@ -1390,8 +1875,8 @@ private fun ThemePage() {
             }
         }
         if (value.style == UiStyle.MIUIX) {
-            item { SwitchCard("悬浮底栏", "使用 Miuix 悬浮导航布局。", value.floatingBar) { update(value.copy(floatingBar = it)) } }
-            item { SwitchCard("顶栏和底栏模糊", "通过 backdrop 对栏位下方内容实时取样模糊。", value.blurBars) { update(value.copy(blurBars = it)) } }
+            item { SwitchCard("液态玻璃悬浮底栏", "按住并拖动水滴切换页面，关闭后使用普通底栏。", value.floatingBar) { update(value.copy(floatingBar = it)) } }
+            if (supportsBarBlur()) item { SwitchCard("顶栏和底栏模糊", "实时模糊栏位下方的页面内容。", value.blurBars) { update(value.copy(blurBars = it)) } }
         }
     }
 }
@@ -1417,17 +1902,7 @@ private fun DnsPage() {
     PageList {
         item { PageTitle("Android 系统 DNS", "配置 AdGuard Home 上游或恢复系统解析器") }
         item { ManagerCard("上游 DNS") { OutlinedTextField(upstream, { upstream = it }, Modifier.fillMaxWidth(), minLines = 3, label = { Text("每行一个上游地址") }); Button(onClick = {
-            scope.launch {
-                val values = upstream.lines().map(String::trim).filter(String::isNotBlank)
-                val saved = withContext(Dispatchers.IO) { runCatching { api.post("/control/dns_config", JSONObject().put("upstream_dns", JSONArray(values))) } }
-                if (saved.isSuccess) {
-                    // 立即同步 iptables 放行列表,避免上游改成 IP 后被重定向成环。
-                    withContext(Dispatchers.IO) { runCatching { control.execute("rules") } }
-                    message = "上游 DNS 已保存，拦截规则已同步"
-                } else {
-                    message = friendlyError(saved.exceptionOrNull()!!)
-                }
-            }
+            scope.launch { val values = upstream.lines().map(String::trim).filter(String::isNotBlank); val result = withContext(Dispatchers.IO) { runCatching { api.post("/control/dns_config", JSONObject().put("upstream_dns", JSONArray(values))) } }; message = result.fold({ "上游 DNS 已保存" }, ::friendlyError) }
         }) { Text("保存") } } }
         item { ManagerCard("恢复系统 DNS", "停止模块、撤销 DNS 接管，并验证域名解析恢复。") { OutlinedButton(onClick = { confirmRecover = true }) { Text("停止并恢复") } } }
         message?.let { item { Text(it, color = MaterialTheme.colorScheme.primary) } }
@@ -1438,14 +1913,14 @@ private fun DnsPage() {
 }
 
 @Composable
-private fun AboutPage() {
+private fun AboutPage(activate: (() -> Unit)?) {
+    var logoTaps by remember { mutableIntStateOf(0) }
+    val logoModifier = if (activate == null) Modifier else Modifier.clickable {
+        if (++logoTaps == 10) activate()
+    }
     val context = LocalContext.current
     val versionName = remember(context) {
-        context.packageManager
-            .getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-            .versionName
-            ?.replace("(", " (")
-            .orEmpty()
+        com.adguardhome.android.BuildConfig.VERSION_NAME.replace("(", " (")
     }
     val control = remember { ModuleControlClient() }
     val scope = rememberCoroutineScope()
@@ -1458,10 +1933,10 @@ private fun AboutPage() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                Surface(modifier = logoModifier, shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                     Icon(
                         painterResource(R.drawable.ic_shield),
-                        null,
+                        "AdGuard Home Logo",
                         Modifier.size(92.dp).padding(16.dp),
                         tint = MaterialTheme.colorScheme.primary,
                     )
@@ -1605,7 +2080,7 @@ private fun CustomRulesPage() {
                                 shadowElevation = 18.dp.toPx()
                             }
                         },
-                    colors = CardDefaults.cardColors(containerColor = if (draggingId == rule.id) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface),
+                    colors = CardDefaults.cardColors(containerColor = blockContainerColor(if (draggingId == rule.id) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)),
                 ) {
                     Row(
                         Modifier.fillMaxWidth().height(72.dp).padding(start = 14.dp, end = 4.dp),
@@ -1845,7 +2320,7 @@ private fun ProxySubscriptions() {
             links.addAll(it.lines().map(String::trim).filter(::validUrl))
         }.onFailure { error = friendlyError(it) }
         val compat = withContext(Dispatchers.IO) { runCatching { requireControlSuccess(control.execute("proxy-status")) } }
-        compat.onSuccess { status = proxyCompatStatusText(it.output) }
+        compat.onSuccess { status = it.output.trim().ifBlank { "代理兼容状态未知" } }
             .onFailure { status = "代理兼容状态暂不可用，仍可添加订阅" }
     }
     PageList {
@@ -1858,7 +2333,7 @@ private fun ProxySubscriptions() {
             ) {
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("使用前请关闭系统代理", style = MaterialTheme.typography.titleSmall)
-                    Text("为了保证订阅兼容功能生效，请关闭代理软件的“系统代理”功能。")
+                    Text("请关闭代理软件的“系统代理”功能。TUN 和透明代理可独立运行。若代理代发 DNS，应用白名单可能无法识别原应用。")
                     Text("Clash Meta：首页 → 设置 → 网络 → 系统代理")
                     Text("FlClash：下方工具 → 进阶配置 → 网络 → 系统代理")
                 }
@@ -1927,8 +2402,26 @@ private fun formatPauseRemaining(duration: Long): String {
     val seconds = totalSeconds % 60L
     return "${hours} 时 ${minutes} 分 ${seconds} 秒"
 }
-@Composable private fun StatCard(label: String, value: String, modifier: Modifier = Modifier) = Card(modifier, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) { Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) { Text(value, style = MaterialTheme.typography.titleLarge); Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp) } }
-@Composable private fun ManagerCard(title: String, text: String = "", content: (@Composable () -> Unit)? = null) = Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); if (text.isNotEmpty()) Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant); content?.invoke() } }
+/**
+ * 所有 Miuix 功能区块统一走这里:只改卡片背景色的 alpha,文字与图标的内容色不变,
+ * 因此调低透明度时文字仍然清晰。默认 100% 时与原生 Miuix 卡片完全一致。
+ */
+@Composable
+private fun MiuixCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val alpha = LocalThemeSettings.current.value.blockAlpha.coerceIn(0, 100) / 100f
+    val base = MiuixCardDefaults.defaultColors()
+    val colors = if (alpha >= 1f) base else MiuixCardDefaults.defaultColors(
+        color = base.color.copy(alpha = base.color.alpha * alpha),
+        contentColor = base.contentColor,
+    )
+    MiuixCardBase(modifier = modifier, colors = colors, content = content)
+}
+
+@Composable private fun StatCard(label: String, value: String, modifier: Modifier = Modifier) = Card(modifier, colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surface))) { Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) { Text(value, style = MaterialTheme.typography.titleLarge); Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp) } }
+@Composable private fun ManagerCard(title: String, text: String = "", content: (@Composable () -> Unit)? = null) = Card(colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); if (text.isNotEmpty()) Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant); content?.invoke() } }
 @Composable private fun EntryCard(title: String, text: String, action: () -> Unit) = ManagerCard(title, text) { TextButton(onClick = action) { Text("打开"); Icon(Icons.Rounded.ChevronRight, null) } }
 @Composable private fun SwitchCard(title: String, text: String, checked: Boolean, enabled: Boolean = true, onChecked: (Boolean) -> Unit) = ManagerCard(title) { Row(verticalAlignment = Alignment.CenterVertically) { Text(text, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant); Switch(checked, onChecked, enabled = enabled) } }
 @Composable private fun ErrorText(text: String) = Text(text, color = MaterialTheme.colorScheme.error)
@@ -1937,7 +2430,7 @@ private fun formatPauseRemaining(duration: Long): String {
     shape = RoundedCornerShape(6.dp),
 ) { Text(text, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), color = if (failed) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface) }
 @Composable
-private fun ConfirmDialog(title: String, text: String, confirm: String, dismiss: () -> Unit, confirmEnabled: Boolean = true, action: () -> Unit) {
+private fun ConfirmDialog(title: String, text: String, confirm: String, dismiss: () -> Unit, action: () -> Unit) {
     if (LocalThemeSettings.current.value.style == UiStyle.MIUIX) {
         WindowDialog(
             show = true,
@@ -1950,11 +2443,11 @@ private fun ConfirmDialog(title: String, text: String, confirm: String, dismiss:
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             ) {
                 MiuixTextButton("取消", onClick = dismiss)
-                MiuixTextButton(confirm, onClick = action, enabled = confirmEnabled, colors = MiuixButtonDefaults.textButtonColorsPrimary())
+                MiuixTextButton(confirm, onClick = action, colors = MiuixButtonDefaults.textButtonColorsPrimary())
             }
         }
     } else {
-        AlertDialog(onDismissRequest = dismiss, title = { Text(title) }, text = { Text(text) }, confirmButton = { TextButton(onClick = action, enabled = confirmEnabled) { Text(confirm) } }, dismissButton = { TextButton(onClick = dismiss) { Text("取消") } })
+        AlertDialog(onDismissRequest = dismiss, title = { Text(title) }, text = { Text(text) }, confirmButton = { TextButton(onClick = action) { Text(confirm) } }, dismissButton = { TextButton(onClick = dismiss) { Text("取消") } })
     }
 }
 private fun validUrl(value: String) = value.trim().let { it.startsWith("http://") || it.startsWith("https://") }
@@ -1970,74 +2463,6 @@ private fun moduleResultMessage(actionName: String, result: ModuleControlClient.
     }
 }
 
-// 归一化核心返回的 reason:0.107.x 返回名称字符串(如 FilteredBlackList);
-// 部分历史数据或迁移后的记录可能是枚举数字(0-11),这里统一还原成名称。
-private fun normalizeQueryReason(raw: String): String {
-    val value = raw.trim()
-    if (value.isEmpty()) return ""
-    if (value.all(Char::isDigit)) {
-        return when (value.toInt()) {
-            0 -> "NotFilteredNotFound"
-            1 -> "NotFilteredWhiteList"
-            2 -> "NotFilteredError"
-            3 -> "FilteredBlackList"
-            4 -> "FilteredSafeBrowsing"
-            5 -> "FilteredParental"
-            6 -> "FilteredInvalid"
-            7 -> "FilteredSafeSearch"
-            8 -> "FilteredBlockedService"
-            9 -> "Rewrite"
-            10 -> "RewriteEtcHosts"
-            11 -> "RewriteRule"
-            else -> ""
-        }
-    }
-    return value
-}
-
-// 已知 reason 对应的核心显示文案,与核心 web UI(AGH 0.107.78)的
-// FILTERED_STATUS_TO_META_MAP + zh-cn 语言包保持一致:
-//   FilteredBlackList → 已拦截,FilteredBlockedService → 已阻止的服务,
-//   FilteredSafeBrowsing → 拦截的威胁,FilteredParental → 被家长控制阻止,
-//   FilteredSafeSearch → 安全搜索,Rewrite* → 重写项,
-//   NotFilteredWhiteList → 允许项,NotFilteredNotFound → 已处理。
-// 空值或未知值返回 null,由 querylog 分类筛选兜底。
-private fun queryReasonLabel(reason: String): String? = when (reason) {
-    "FilteredBlackList", "FilteredBlockList" -> "已拦截"
-    "FilteredBlockedService", "FilteredBlockingService" -> "已阻止的服务"
-    "FilteredSafeBrowsing" -> "拦截的威胁"
-    "FilteredParental" -> "被家长控制阻止"
-    "FilteredSafeSearch" -> "安全搜索"
-    "Rewrite", "RewriteRule", "RewriteEtcHosts" -> "重写项"
-    "NotFilteredWhiteList", "NotFilteredAllowList" -> "允许项"
-    "NotFilteredNotFound", "NotFiltered", "NotFilteredError" -> "已处理"
-    else -> null
-}
-
-// 查询日志条目的匹配键:同一时刻同一域名同一客户端的记录视为同一条。
-private fun queryEntryKey(row: JSONObject): String {
-    val name = row.optJSONObject("question")?.optString("name", "").orEmpty()
-    return row.optString("time", "") + "|" + name + "|" + row.optString("client", "")
-}
-
-// 把模块端 proxy-status 的原始输出(如 "waiting detected=0 managed=0")
-// 转成管理器里的可读状态,避免把 detected/managed 的内部计数当成启用状态展示。
-private fun proxyCompatStatusText(raw: String): String {
-    val line = raw.trim().lineSequence().firstOrNull()?.trim().orEmpty()
-    if (line.isEmpty()) return "代理兼容状态未知"
-    val managed = Regex("managed=(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-    return when {
-        line.startsWith("active") -> if (managed > 0) "已启用 · 兼容已生效（接管 $managed 个代理配置）" else "已启用 · 兼容已生效"
-        line.startsWith("waiting") || line == "waiting-for-proxy" -> "已启用 · 等待受支持的代理运行"
-        line.startsWith("disabled") -> "代理兼容未启用 · 添加订阅后自动开启"
-        line == "no-supported-config" -> "已启用 · 未检测到可兼容的代理配置"
-        line == "saved-sync-pending" -> "已启用 · 订阅已保存，等待代理运行时同步"
-        line == "helper-unavailable" -> "代理兼容组件不可用，请重新安装模块"
-        line == "busy" -> "代理兼容正在执行其他操作，请稍后重试"
-        else -> line
-    }
-}
-
 private fun friendlyError(error: Throwable): String = when {
     error.message.isNullOrBlank() -> "操作失败：${error.javaClass.simpleName}"
     error.message!!.contains("Connection refused", true) -> "无法连接模块，请确认模块已启用且控制桥正在运行"
@@ -2048,3 +2473,9 @@ private fun friendlyError(error: Throwable): String = when {
         else -> "操作失败：$message"
     }
 }
+
+
+
+
+
+

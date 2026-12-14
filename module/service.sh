@@ -16,7 +16,6 @@
 # ------------------------------------------------------------------------------
 MODDIR=${0%/*}                                    # 模块根目录（脚本所在目录的父目录）
 DATA_DIR=/data/adb/agh                           # 数据持久化目录，存放配置、日志、状态文件
-CONFIG=$DATA_DIR/AdGuardHome.yaml                 # AdGuard Home 主配置文件
 AGH_BIN=$MODDIR/system/bin/AdGuardHome            # AdGuard Home 二进制文件路径
 CTL=$MODDIR/system/bin/aghctl                     # 控制脚本路径，用于管理服务生命周期
 BRIDGE=$MODDIR/system/bin/aghbridge               # 原生控制桥二进制，监听本地端口接受控制命令
@@ -56,10 +55,27 @@ portable_sleep() {
 # 统一运行时状态 (adgyaml)
 # 读写实现集中在 system/bin/aghstate,旧版散落的小文件在首次运行时自动并入。
 # ------------------------------------------------------------------------------
-. "$AGH_STATE_LIB" 2>/dev/null || :
+# Hold one supervisor per boot. Do not inherit this fd in long-lived children.
+module_present() {
+  [ -x "$CTL" ] && [ -x "$BRIDGE" ] && [ -x "$AGH_BIN" ] &&
+    [ ! -e "$MODDIR/.agh-uninstalling" ] && [ ! -e "$MODDIR/remove" ]
+}
+[ -f "$CTL" ] && [ -f "$BRIDGE" ] && [ -f "$AGH_BIN" ] || exit 1
+[ ! -e "$MODDIR/.agh-uninstalling" ] && [ ! -e "$MODDIR/remove" ] || exit 0
+mkdir -p "$DATA_DIR/work" || exit 1
+if command -v flock >/dev/null 2>&1; then
+  exec 8>>"$DATA_DIR/work/supervisor.lock" || exit 1
+  flock -n 0 <&8 || exit 0
+else
+  owner=$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)
+  case "$owner" in ''|*[!0-9]*|0|1) ;; *)
+    if [ -r "/proc/$owner/cmdline" ] && tr '\000' '\n' < "/proc/$owner/cmdline" | grep -Fxq "$0"; then exit 0; fi ;;
+  esac
+fi
+echo "$$" > "$DATA_DIR/work/supervisor.pid" || exit 1
+. "$AGH_STATE_LIB" 2>/dev/null || exit 1
 state_init >/dev/null 2>&1 || :
-# 清理历史遗留的状态写入临时文件(正常情况下不存在)。
-rm -f "$STATE_FILE".set.* 2>/dev/null || :
+# 状态文件由 aghstate 串行写入，避免删除并发写入的临时文件。
 
 # ------------------------------------------------------------------------------
 # 初始化目录结构和权限
@@ -156,7 +172,7 @@ maintain_logs() {
 watch_proxy_state() {
   local result
   trap 'exit 0' HUP INT TERM
-  while :; do
+  while module_present; do
     result=$("$PROXY_CTL" watch 2>/dev/null) || result=
     case "$result" in
       "active detected="*)
@@ -209,7 +225,7 @@ start_bridge() {
   state_init || return 1
   bridge_running && return 0                                     # 已运行则跳过
   state_set bridge_pid 0
-  "$BRIDGE" >> "$DATA_DIR/logs/bridge.log" 2>&1 &                # 后台启动控制桥
+  "$BRIDGE" 8>&- >> "$DATA_DIR/logs/bridge.log" 2>&1 &                # 后台启动控制桥
   state_set bridge_pid "$!"                                      # 记录 PID
   portable_sleep 1                                               # 等待进程启动
   bridge_running                                                 # 验证是否成功启动
@@ -223,7 +239,7 @@ stop_bridge() {
   local pid
   if bridge_running; then
     pid=$(state_get bridge_pid 2>/dev/null)
-    case "$pid" in ''|*[!0-9]*|0) ;; *) kill "$pid" 2>/dev/null ;; esac
+    case "$pid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$pid" aghbridge && kill "$pid" 2>/dev/null ;; esac
   fi
   state_set bridge_pid 0
 }
@@ -241,6 +257,7 @@ cleanup_on_exit() {
   trap - HUP INT TERM                                            # 清除信号处理
   [ -n "$LOG_MAINT_PID" ] && kill "$LOG_MAINT_PID" 2>/dev/null  # 停止日志维护子进程
   [ -n "$PROXY_WATCH_PID" ] && kill "$PROXY_WATCH_PID" 2>/dev/null  # 停止代理监控子进程
+  module_present || exit 0
   stop_bridge                                                    # 停止控制桥
   "$CTL" stop >> "$DATA_DIR/logs/service.log" 2>&1               # 停止 AdGuard Home 服务
   echo "$(portable_date '+%Y-%m-%d %H:%M:%S') service supervisor stopped" >> "$DATA_DIR/logs/service.log"
@@ -255,54 +272,33 @@ trap cleanup_on_exit HUP INT TERM
 # ==============================================================================
 
 # 启动日志维护子进程（每天午夜裁剪日志）
-maintain_logs &
+maintain_logs 8>&- &
 LOG_MAINT_PID=$!
 
 # 启动代理状态监控子进程（每 3 秒检查代理状态）
-watch_proxy_state &
+watch_proxy_state 8>&- &
 PROXY_WATCH_PID=$!
-
-# ==============================================================================
-# 配置文件初始化
-# ==============================================================================
-
-# 如果数据目录中没有配置文件，从模块中复制默认配置
-if [ ! -s "$CONFIG" ]; then
-  cp "$MODDIR/AdGuardHome.yaml" "$CONFIG"
-  chmod 600 "$CONFIG"                                            # 设置配置文件权限
-fi
 
 # 启动控制桥
 start_bridge || echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control bridge failed to start" >> "$DATA_DIR/logs/service.log"
 
 # ==============================================================================
-# 清理残留的控制锁
-# 解决进程被 SIGKILL 后锁目录残留导致 "busy" 错误的问题
-# ==============================================================================
-CONTROL_LOCK="$DATA_DIR/control.lock"
-if [ -d "$CONTROL_LOCK" ]; then
-  # 检查锁是否过期（超过 30 秒）
-  if [ -f "$CONTROL_LOCK/owner" ]; then
-    lock_pid=$(sed -n 's/^pid=\([0-9][0-9]*\).*/\1/p' "$CONTROL_LOCK/owner" 2>/dev/null | sed -n '1p')
-    lock_action=$(sed -n 's/^action=//p' "$CONTROL_LOCK/owner" 2>/dev/null | sed -n '1p')
-    # 如果持有锁的进程已死亡，清除锁
-    if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
-      rm -rf "$CONTROL_LOCK" 2>/dev/null
-      echo "$(portable_date '+%Y-%m-%d %H:%M:%S') cleaned stale control lock (dead pid=$lock_pid, action=$lock_action)" >> "$DATA_DIR/logs/service.log"
-    fi
-  else
-    # 没有 owner 文件的孤立锁目录
-    rm -rf "$CONTROL_LOCK" 2>/dev/null
-    echo "$(portable_date '+%Y-%m-%d %H:%M:%S') cleaned orphan control lock directory" >> "$DATA_DIR/logs/service.log"
+# Stop retrying when the module is being removed, without touching network
+# settings owned by uninstall.sh or a replacement supervisor.
+guard_supervisor() {
+  if ! module_present || [ "$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)" != "$$" ]; then
+    [ -z "$LOG_MAINT_PID" ] || kill "$LOG_MAINT_PID" 2>/dev/null
+    [ -z "$PROXY_WATCH_PID" ] || kill "$PROXY_WATCH_PID" 2>/dev/null
+    exit 0
   fi
-fi
+}
 
-# ==============================================================================
 # 等待系统启动完成
 # Android 系统启动完成后，sys.boot_completed 属性会设置为 "1"
 # 在此之前不启动服务，避免依赖未就绪的系统服务
 # ==============================================================================
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
+  guard_supervisor
   portable_sleep 2
 done
 
@@ -332,11 +328,19 @@ fi
 #   - 服务运行中 → 执行周期性 sync
 # ==============================================================================
 
+service_running() {
+  case "$("$CTL" status 2>/dev/null)" in
+    running|'running (iptables fallback)') return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 manual_cleaned=0           # 是否已执行手动停止的清理
 failures=0                 # 连续启动失败次数（用于指数退避）
 sync_ticks=0               # 同步计数器（每 2 个 tick 执行一次 sync）
 
 while :; do
+  guard_supervisor
   # 确保控制桥始终运行
   start_bridge || echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control bridge restart failed" >> "$DATA_DIR/logs/service.log"
 
@@ -345,14 +349,14 @@ while :; do
     # 状态 1：用户手动停止了过滤
     # 执行一次清理后等待用户重新启用
     # ----------------------------------------------------------------
-    if [ "$manual_cleaned" != "1" ]; then
+    if [ "$manual_cleaned" != "1" ] && module_present; then
       "$CTL" cleanup >> "$DATA_DIR/logs/service.log" 2>&1
       manual_cleaned=1
     fi
     failures=0
     sync_ticks=0
 
-  elif [ "$("$CTL" status 2>/dev/null)" != "running" ]; then
+  elif ! service_running; then
     # ----------------------------------------------------------------
     # 状态 2：服务未运行（可能是崩溃或首次启动）
     # 执行 cleanup + start 序列尝试恢复
@@ -360,18 +364,8 @@ while :; do
     manual_cleaned=0
     sync_ticks=0
 
-    # 启动前清理残留的控制锁
-    if [ -d "$CONTROL_LOCK" ]; then
-      lock_pid=$(sed -n 's/^pid=\([0-9][0-9]*\).*/\1/p' "$CONTROL_LOCK/owner" 2>/dev/null | sed -n '1p')
-      if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
-        rm -rf "$CONTROL_LOCK" 2>/dev/null
-        echo "$(portable_date '+%Y-%m-%d %H:%M:%S') cleaned stale lock before service restart" >> "$DATA_DIR/logs/service.log"
-      fi
-    fi
-
-    # 执行清理和启动序列
-    "$CTL" cleanup >> "$DATA_DIR/logs/service.log" 2>&1
-    if "$CTL" start >> "$DATA_DIR/logs/service.log" 2>&1 && [ "$("$CTL" status 2>/dev/null)" = "running" ]; then
+    guard_supervisor
+    if "$CTL" supervisor-start >> "$DATA_DIR/logs/service.log" 2>&1 && service_running; then
       failures=0                                               # 启动成功，重置失败计数
     else
       # 启动失败，使用指数退避策略避免高频重试
@@ -383,7 +377,11 @@ while :; do
         *) retry_delay=60 ;;                                   # 后续失败：等待 60 秒
       esac
       echo "$(portable_date '+%Y-%m-%d %H:%M:%S') start failed; retrying in ${retry_delay}s" >> "$DATA_DIR/logs/service.log"
-      portable_sleep "$retry_delay"
+      while [ "$retry_delay" -gt 0 ]; do
+        portable_sleep 5
+        guard_supervisor
+        retry_delay=$((retry_delay - 5))
+      done
       continue                                                 # 跳过后续的 sleep，立即重试
     fi
 
@@ -403,6 +401,7 @@ while :; do
       #   - 同步 IPv6 DNS 回退规则
       #   - 更新代理兼容配置
       #   - 启动/维护系统策略清理器
+      guard_supervisor
       "$CTL" sync >> "$DATA_DIR/logs/service.log" 2>&1
       sync_ticks=0
     fi

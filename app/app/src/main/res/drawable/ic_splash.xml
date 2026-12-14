@@ -1,0 +1,12 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 启动遮罩:透明底 + 白色盾牌,其余区域由蓝色 splash 背景填充 -->
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.72" android:scaleY="0.72">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M54,16 L88,31 L88,56 C88,76 73,90 54,99 C35,90 20,76 20,56 L20,31 Z" />
+    </group>
+</vector>

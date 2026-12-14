@@ -12,12 +12,12 @@ import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
+import android.util.Base64;
 
 public final class ApiClient {
     private static final int DEFAULT_PORT = 3000;
     private static volatile int port = DEFAULT_PORT;
-    private static final String AUTH = "Basic " + Base64.getEncoder().encodeToString("root:root".getBytes(StandardCharsets.UTF_8));
+    private static final String AUTH = "Basic " + Base64.encodeToString("root:root".getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
     // HttpURLConnection 只从 CookieHandler.getDefault() 里取 cookie 存储,
     // 因此整个应用必须共用同一个 CookieManager 与同一个 loggedIn 状态。
     // 之前每个 Compose recomposition 都会 new 一个 ApiClient 并 setDefault,
@@ -139,3 +139,4 @@ public final class ApiClient {
         return result.toString();
     }
 }
+

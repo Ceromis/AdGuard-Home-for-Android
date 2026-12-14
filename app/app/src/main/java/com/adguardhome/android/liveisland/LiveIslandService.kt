@@ -233,6 +233,7 @@ class LiveIslandService : Service() {
     }
 
     private fun createChannel() {
+        if (Build.VERSION.SDK_INT < 26) return
         val channel = NotificationChannel(
             CHANNEL_ID,
             "灵动岛",
@@ -253,7 +254,9 @@ class LiveIslandService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val snapshot = snapshotFlow.value
-        val builder = Notification.Builder(this, CHANNEL_ID)
+        @Suppress("DEPRECATION")
+        val builder = (if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL_ID)
+            else Notification.Builder(this).setPriority(Notification.PRIORITY_LOW))
             .setSmallIcon(R.drawable.ic_shield)
             .setContentTitle("AdGuard Home")
             .setContentText(statusText(snapshot))

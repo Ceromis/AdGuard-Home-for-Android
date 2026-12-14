@@ -54,6 +54,40 @@ state_write() {
   return 0
 }
 
+
+# Only signal our executable or a shell running our script. Reject sentinel and stale PIDs.
+agh_pid_matches() {
+  local pid=$1 name=$2 args first
+  case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+  [ "$pid" -gt 1 ] 2>/dev/null && [ "$pid" -le 4194304 ] 2>/dev/null || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  args=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n 2)
+  first=$(printf '%s\n' "$args" | head -n 1)
+  case "$first" in
+    */system/bin/"$name") return 0 ;;
+    */sh|sh|*/ash|ash|*/mksh|mksh)
+      case "$name" in aghappclean|aghctl) ;; *) return 1 ;; esac
+      case "$(printf '%s\n' "$args" | sed -n '2p')" in */system/bin/"$name") return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+save_private_dns_state() {
+  local saved mode specifier
+  saved=$(state_get private_dns_saved) || return 1
+  case "$saved" in 1) return 0 ;; 0|'') ;; *) return 1 ;; esac
+  mode=$(settings get global private_dns_mode 2>/dev/null) || return 1
+  specifier=$(settings get global private_dns_specifier 2>/dev/null) || return 1
+  case "$mode" in off|opportunistic|hostname|null) ;; *) return 1 ;; esac
+  case "$specifier" in *[[:space:]]*) return 1 ;; esac
+  if [ "$mode" = hostname ]; then
+    case "$specifier" in ''|null) return 1 ;; esac
+  fi
+  state_set private_dns_mode "$mode" &&
+    state_set private_dns_specifier "$specifier" &&
+    state_set private_dns_saved 1
+}
+
 state_defaults() {
   mkdir -p "$DATA_DIR" || return 1
   {
@@ -80,7 +114,6 @@ state_defaults() {
     echo 'resolver_health_checked_at:'
     echo 'iptables_fallback_netid:'
     echo 'iptables_fallback_started:'
-    echo 'network_alert:'
   } > "$STATE_FILE.tmp.$$" || return 1
   chmod 600 "$STATE_FILE.tmp.$$" 2>/dev/null || :
   mv "$STATE_FILE.tmp.$$" "$STATE_FILE" || { rm -f "$STATE_FILE.tmp.$$"; return 1; }
@@ -145,9 +178,6 @@ state_migrate() {
   if [ -s "$DATA_DIR/iptables-fallback" ]; then
     state_write iptables_fallback_netid "$(sed -n 's/^netid=//p' "$DATA_DIR/iptables-fallback" 2>/dev/null | head -n 1)"
     state_write iptables_fallback_started "$(sed -n 's/^started=//p' "$DATA_DIR/iptables-fallback" 2>/dev/null | head -n 1)"
-  fi
-  if [ -s "$DATA_DIR/network-alert" ]; then
-    state_write network_alert active
   fi
   if [ -s "$DATA_DIR/cacerts.pem" ]; then
     mkdir -p "$DATA_DIR/work" 2>/dev/null

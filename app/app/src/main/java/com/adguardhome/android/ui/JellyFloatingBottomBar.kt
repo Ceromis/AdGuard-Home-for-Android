@@ -1,292 +1,301 @@
 /*
- * Interaction and rendering model adapted from KernelSU Manager's
- * FloatingBottomBar and DampedDragAnimation (Apache 2.0).
+ * Native Compose adaptation of Ceromis liquid-glass-tab-all-android and the
+ * KernelSU Manager floating bar (Apache 2.0). See third_party/liquid-glass/NOTICE.
  */
 package com.adguardhome.android.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.EaseOut
-import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.unit.Density
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.ui.geometry.*
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.util.lerp
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.blur.Backdrop
-import top.yukonga.miuix.kmp.blur.blur
-import top.yukonga.miuix.kmp.blur.drawBackdrop
-import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
-import top.yukonga.miuix.kmp.theme.MiuixTheme
-import kotlin.math.abs
-import kotlin.math.floor
-import kotlin.math.roundToInt
-import kotlin.math.sign
+import kotlin.math.*
 
-private val PositionSpring = spring<Float>(
-    dampingRatio = 1f,
-    stiffness = 1000f,
-    visibilityThreshold = 0.001f,
-)
-
-private val PressInSpring = spring<Float>(
-    dampingRatio = 0.6f,
-    stiffness = 250f,
-    visibilityThreshold = 0.001f,
-)
-
-private val PressOutSpring = spring<Float>(
-    dampingRatio = 0.7f,
-    stiffness = 250f,
-    visibilityThreshold = 0.001f,
-)
+@Composable
+private fun tabAccent(): Color {
+    val colors = MaterialTheme.colorScheme
+    val primary = colors.primary
+    return when {
+        colors.surface.luminance() < .5f && primary.luminance() < .33f -> lerp(primary, Color.White, .42f)
+        colors.surface.luminance() >= .5f && primary.luminance() > .15f -> lerp(primary, Color.Black, .32f)
+        else -> primary
+    }
+}
 
 @Composable
 fun JellyFloatingBottomBar(
     selectedIndex: Int,
     onSelected: (Int) -> Unit,
+    onPressChange: (Boolean) -> Unit,
     tabsCount: Int,
-    backdrop: Backdrop,
+    backdrop: LayerBackdrop,
     blurEnabled: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable RowScope.(index: Int, selected: Boolean) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
-    val position = remember { Animatable(selectedIndex.toFloat()) }
-    val press = remember { Animatable(0f) }
-    val panelDrag = remember { Animatable(0f) }
-    val dragVelocity = remember { Animatable(0f) }
-    var pressJob by remember { mutableStateOf<Job?>(null) }
-    var settleJob by remember { mutableStateOf<Job?>(null) }
-    var tabWidthPx by remember { mutableFloatStateOf(0f) }
-    var totalWidthPx by remember { mutableFloatStateOf(0f) }
-    var dragging by remember { mutableStateOf(false) }
-    val blur = blurEnabled && isRenderEffectSupported()
-    val shape = CircleShape
-    val baseColor = MaterialTheme.colorScheme.surface
-    val dropletColor = if (MaterialTheme.colorScheme.background.luminance() < 0.5f) {
-        Color.White.copy(alpha = 0.10f)
-    } else {
-        Color.Black.copy(alpha = 0.10f)
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val select by rememberUpdatedState(onSelected)
+    val pressChange by rememberUpdatedState(onPressChange)
+    var down by remember { mutableStateOf(false) }
+    var drag by remember { mutableStateOf<Float?>(null) }
+    var speed by remember { mutableFloatStateOf(0f) }
+    var pullTarget by remember { mutableFloatStateOf(0f) }
+    val pull by animateFloatAsState(pullTarget,
+        spring(if (down) .9f else .62f, if (down) 950f else 360f, .001f), label = "bar pull")
+    val maxPull = 4.5.dp
+    val pressure by animateFloatAsState(if (down) 1f else 0f, spring(.74f, 340f), label = "lens pressure")
+    // Sample touch coordinates directly. Spring only when snapping to a tab.
+    val springPosition = remember { androidx.compose.animation.core.Animatable(selectedIndex.toFloat()) }
+    var releasedAt by remember { mutableStateOf<Float?>(null) }
+    val position by remember { derivedStateOf { drag ?: releasedAt ?: springPosition.value } }
+    LaunchedEffect(selectedIndex, down) {
+        if (!down) {
+            releasedAt?.let { springPosition.snapTo(it) }
+            releasedAt = null
+            springPosition.animateTo(selectedIndex.toFloat(), spring(.82f, 480f, .001f))
+        }
     }
-
-    LaunchedEffect(selectedIndex, dragging) {
-        if (!dragging) position.animateTo(selectedIndex.toFloat(), PositionSpring)
+    val stretch by animateFloatAsState(speed, spring(.65f, 310f), label = "lens stretch")
+    val light = rememberGlassLight()
+    val bloomLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val screenDensity = androidx.compose.ui.platform.LocalDensity.current
+    DisposableEffect(bloomLayer, screenDensity) {
+        val radius = with(screenDensity) { 2.4.dp.toPx() }
+        bloomLayer?.renderEffect = BlurEffect(radius, radius, TileMode.Decal)
+        onDispose { }
     }
-
-    val panelShift = if (totalWidthPx == 0f) 0f else {
-        val fraction = (panelDrag.value / totalWidthPx).coerceIn(-1f, 1f)
-        with(density) { 4.dp.toPx() } * fraction.sign * EaseOut.transform(abs(fraction))
+    val surface = MaterialTheme.colorScheme.surface
+    val dark = surface.luminance() < .5f
+    val accent = tabAccent()
+    var shaders by remember { mutableStateOf<GlassShaders?>(null) }
+    var priming by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val compiled = withContext(Dispatchers.Default) { GlassShaders.create() } ?: return@LaunchedEffect
+        withFrameNanos { }
+        priming = true
+        shaders = compiled
+        repeat(2) { withFrameNanos { } }
+        priming = false
     }
+    val bar = if (blurEnabled && supportsBarBlur()) {
+        Modifier.textureBlur(backdrop, RectangleShape, 13f, surface.copy(alpha = .44f))
+    } else Modifier.background(surface.copy(alpha = .78f))
 
-    Box(
-        modifier = modifier
-            .width(IntrinsicSize.Min)
-            .height(64.dp)
-            .pointerInput(tabsCount, tabWidthPx, totalWidthPx, isLtr) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val tracker = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
-                    dragging = true
-                    var draggedDistance = 0f
-                    var previous = down.position
-                    settleJob?.cancel()
-                    pressJob?.cancel()
-                    pressJob = scope.launch { press.animateTo(1f, PressInSpring) }
-                    scope.launch { panelDrag.snapTo(0f) }
-                    try {
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            val delta = change.position.x - previous.x
-                            previous = change.position
-                            tracker.addPosition(change.uptimeMillis, change.position)
-                            draggedDistance += delta
-                            if (tabWidthPx > 0f && abs(draggedDistance) > viewConfiguration.touchSlop) {
-                                val direction = if (isLtr) 1f else -1f
-                                val attempted = position.value + delta / tabWidthPx * direction
-                                val next = attempted.coerceIn(0f, (tabsCount - 1).toFloat())
-                                val velocity = tracker.calculateVelocity().x / tabWidthPx /
-                                    (tabsCount - 1).coerceAtLeast(1)
-                                scope.launch {
-                                    position.snapTo(next)
-                                    if (attempted == next) {
-                                        panelDrag.snapTo(0f)
-                                    } else {
-                                        panelDrag.snapTo(panelDrag.value + delta)
-                                    }
-                                    dragVelocity.snapTo(velocity)
-                                }
+    // Read animated values only in the draw/layer passes, keeping the tab row stable.
+    val lens = {
+        GlassLens(if (rtl) tabsCount - 1 - position else position, tabsCount,
+            pressure.coerceIn(0f, 1f), stretch.coerceIn(-.2f, 1.15f))
+    }
+    // Prime the GPU with near-zero displacement before the first touch.
+    val effectiveLens = {
+        val current = lens()
+        if (priming && current.pressure < .002f) current.copy(pressure = .002f) else current
+    }
+    Box(modifier.height(88.dp), contentAlignment = Alignment.Center) {
+        // Clip one enlarged backdrop to the union. No overlapping opaque end caps.
+        Box(Modifier.matchParentSize().graphicsLayer {
+            val drop = lens()
+            translationX = maxPull.toPx() * pull
+            shape = GlassOutline(drop)
+            clip = true
+            shadowElevation = 7.dp.toPx()
+        }.graphicsLayer {
+            renderEffect = if (blurEnabled) shaders?.backdrop?.effect(size, density, effectiveLens(), accent) else null
+        }.then(bar))
+        Box(Modifier.fillMaxSize().padding(12.dp).pointerInput(tabsCount, rtl) {
+            awaitEachGesture {
+                val first = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                val inset = 4.dp.toPx()
+                val slot = ((size.width - 2 * inset) / tabsCount).coerceAtLeast(1f)
+                var lastX = first.position.x
+                var lastTime = first.uptimeMillis
+                down = true
+                pressChange(true)
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == first.id } ?: break
+                        if (change.isConsumed) break
+                        if (!change.pressed) {
+                            drag?.let {
+                                change.consume()
+                                select(it.roundToInt())
                             }
+                            break
                         }
-                    } finally {
-                        val wasDrag = abs(draggedDistance) > viewConfiguration.touchSlop
-                        val clicked = if (tabWidthPx > 0f) {
-                            val localX = (down.position.x - 4.dp.toPx()).coerceAtLeast(0f)
-                            val physicalIndex = floor(localX / tabWidthPx).toInt().coerceIn(0, tabsCount - 1)
-                            if (isLtr) physicalIndex else tabsCount - 1 - physicalIndex
-                        } else selectedIndex
-                        val target = if (wasDrag) {
-                            position.value.roundToInt().coerceIn(0, tabsCount - 1)
-                        } else clicked
-                        pressJob?.cancel()
-                        settleJob = scope.launch {
-                            launch { panelDrag.animateTo(0f, spring(1f, 300f, 0.5f)) }
-                            launch { dragVelocity.animateTo(0f, spring(0.5f, 300f, 0.01f)) }
-                            val moveJob = launch { position.animateTo(target.toFloat(), PositionSpring) }
-                            snapshotFlow { abs(position.value - target.toFloat()) }.first { it < 0.03f }
-                            onSelected(target)
-                            press.animateTo(0f, PressOutSpring)
-                            moveJob.join()
-                            dragging = false
-                        }
+                        // Follow the original pointer even when it crosses the vertical edge.
+                        val dx = change.position.x - first.position.x
+                        if (drag == null && abs(dx) < viewConfiguration.touchSlop) continue
+                        // Claim horizontal motion before selectable receives it. Taps and
+                        // accessibility actions remain owned by the individual tab.
+                        change.consume()
+
+                        pullTarget = tanh(dx / (slot * 1.4f))
+                        val localX = change.position.x - maxPull.toPx() * pull
+                        val x = ((localX - inset) / slot - .5f).coerceIn(0f, tabsCount - 1f)
+                        drag = if (rtl) tabsCount - 1f - x else x
+                        val dt = (change.uptimeMillis - lastTime).coerceAtLeast(1)
+                        speed = (abs(change.position.x - lastX) * 100f / (slot * dt)).coerceAtMost(1f)
+                        lastX = change.position.x
+                        lastTime = change.uptimeMillis
                     }
+                } finally {
+                    down = false
+                    pressChange(false)
+                    releasedAt = drag
+                    drag = null
+                    speed = 0f
+                    pullTarget = 0f
                 }
-            },
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Box(
-            Modifier
-                .graphicsLayer { translationX = panelShift }
-                .then(
-                    when {
-                        blur -> Modifier.drawBackdrop(
-                            backdrop = backdrop,
-                            shape = { shape },
-                            effects = {
-                                if (blur) blur(6.dp.toPx(), 6.dp.toPx())
-                            },
-                            onDrawSurface = { drawRect(baseColor.copy(alpha = 0.6f)) },
-                        )
-                        else -> Modifier.background(baseColor, shape)
-                    }
-                )
-                .height(64.dp)
-                .padding(4.dp)
-                .onSizeChanged { size ->
-                    totalWidthPx = size.width.toFloat()
-                    tabWidthPx = if (tabsCount == 0) 0f else size.width.toFloat() / tabsCount
-                }
-        ) {
-            Row(Modifier.height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-                repeat(tabsCount) { Spacer(Modifier.defaultMinSize(minWidth = 76.dp).weight(1f)) }
             }
-        }
-
-        if (tabWidthPx > 0f) {
-            Box(
-                Modifier
-                    .padding(horizontal = 4.dp)
-                    .graphicsLayer {
-                        val progressOffset = position.value * tabWidthPx
-                        translationX = (if (isLtr) progressOffset else -progressOffset) + panelShift
-                        val pressedScale = lerp(1f, 78f / 56f, press.value)
-                        val velocity = (dragVelocity.value / 10f).coerceIn(-0.2f, 0.2f)
-                        scaleX = pressedScale / (1f - velocity * 0.75f)
-                        scaleY = pressedScale * (1f - velocity * 0.25f)
-                        clip = false
+        }.graphicsLayer {
+            translationX = maxPull.toPx() * pull
+        }) {
+            Box(Modifier.matchParentSize().drawBehind {
+                val drop = lens()
+                val rect = drop.rect(size, density)
+                val p = drop.pressure
+                val angle = light.value
+                val rail = Rect(Offset.Zero, size)
+                val radius = CornerRadius(min(rect.width, rect.height) / 2)
+                val railLight = angle - PI.toFloat() / 4
+                val lensLight = angle + PI.toFloat() / 2
+                val mask = Path().apply { addRoundRect(RoundRect(rect, radius)) }
+                // The rim of the bar must not cross the expanded lens.
+                clipPath(mask, ClipOp.Difference) {
+                    drawRoundRect(Brush.verticalGradient(listOf(Color.White.copy(if (dark) .31f else .92f),
+                        Color.White.copy(if (dark) .13f else .50f), if (dark) Color.White.copy(.19f) else Color.Black.copy(.085f))),
+                        cornerRadius = CornerRadius(size.height / 2), style = Stroke(1.dp.toPx()))
+                    glint(rail, railLight, .75f, 1.35f, false, false)
+                    glint(rail, railLight + PI.toFloat(), .30f, 1.2f, false, false)
+                }
+                drawRoundRect(if (dark) Color.White else Color.Black, rect.topLeft, rect.size, radius,
+                    alpha = .11f * (1f - p))
+                if (p > .001f) {
+                    val bevel = Brush.verticalGradient(0f to Color.Black.copy(.10f),
+                        .20f to Color.Transparent, .72f to Color.Transparent, 1f to Color.Black.copy(.035f),
+                        startY = rect.top, endY = rect.bottom)
+                    drawRoundRect(bevel, rect.topLeft, rect.size, radius, alpha = p)
+                    drawRoundRect(Color.Black, rect.topLeft, rect.size, radius,
+                        alpha = .22f * p, style = Stroke(1.25.dp.toPx()))
+                }
+                // Bloom extends outside both outlines, with a sharp reflection above it.
+                drawBloom(bloomLayer) {
+                    clipPath(mask, ClipOp.Difference) {
+                        glint(rail, railLight, .75f, 1.35f, true, false)
+                        glint(rail, railLight + PI.toFloat(), .30f, 1.2f, true, false)
                     }
-                    .background(dropletColor, shape)
-                    .width(with(density) { tabWidthPx.toDp() })
-                    .height(56.dp)
-            )
-        }
-
-        Row(
-            Modifier
-                .padding(horizontal = 4.dp)
-                .graphicsLayer { translationX = panelShift }
-                .height(56.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            repeat(tabsCount) { index -> content(index, index == selectedIndex) }
+                    if (p > .001f) {
+                        glint(rect, lensLight, p, .82f, true, true)
+                        glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, true, true)
+                    }
+                }
+                if (p > .001f) {
+                    glint(rect, lensLight, p, .82f, false, true)
+                    glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, false, true)
+                }
+            })
+            Row(Modifier.fillMaxSize().selectableGroup().graphicsLayer {
+                renderEffect = shaders?.tabs?.effect(size, density, effectiveLens(), accent)
+            }.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                repeat(tabsCount) { i ->
+                    Box(Modifier.weight(1f).fillMaxHeight().graphicsLayer {
+                        if (shaders == null) {
+                            val zoom = 1f + .2f * pressure * (1f - abs(position - i)).coerceAtLeast(0f)
+                            scaleX = zoom
+                            scaleY = zoom
+                        }
+                    }) {
+                        Row(Modifier.fillMaxSize()) { content(i, i == selectedIndex) }
+                    }
+                }
+            }
         }
     }
 }
 
-@Composable
-fun RowScope.JellyNavigationItem(
-    icon: ImageVector,
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    Column(
-        Modifier
-            .defaultMinSize(minWidth = 76.dp)
-            .fillMaxHeight()
-            .weight(1f)
-            .clip(CircleShape)
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Tab,
-                onClick = onClick,
-            ),
-        verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        top.yukonga.miuix.kmp.basic.Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
-        )
-        top.yukonga.miuix.kmp.basic.Text(
-            text = label,
-            color = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
-            fontSize = 11.sp,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Clip,
-        )
+private data class GlassOutline(val lens: GlassLens) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val margin = with(density) { 12.dp.roundToPx().toFloat() }
+        val rail = Rect(Offset.Zero, size).deflate(margin)
+        val bar = RoundRect(rail, CornerRadius(rail.height / 2))
+        if (lens.pressure < .001f) return Outline.Rounded(bar)
+        val r = lens.onBackdrop(size, density.density)
+        val droplet = RoundRect(r, CornerRadius(min(r.width, r.height) / 2))
+        return Outline.Generic(Path.combine(PathOperation.Union,
+            Path().apply { addRoundRect(bar) }, Path().apply { addRoundRect(droplet) }))
     }
+
+}
+
+@Composable
+fun RowScope.JellyNavigationItem(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
+    val tint = if (selected) tabAccent() else MaterialTheme.colorScheme.onSurfaceVariant
+    Column(Modifier.fillMaxHeight().weight(1f).selectable(selected,
+        interactionSource = remember { MutableInteractionSource() }, indication = null,
+        role = Role.Tab, onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        top.yukonga.miuix.kmp.basic.Icon(icon, null, Modifier.size(21.dp), tint = tint)
+        top.yukonga.miuix.kmp.basic.Text(label, color = tint, fontSize = 11.sp, maxLines = 1)
+    }
+}
+
+
+
+// Port of the two opposing radial highlights in Ceromis _GlassLighting.
+private fun DrawScope.glint(rect: Rect, direction: Float, strength: Float,
+                            spread: Float, bloom: Boolean, lens: Boolean) {
+    val light = rect.center + Offset(cos(direction) * rect.width * .47f,
+        sin(direction) * rect.height * .46f)
+    val brush = Brush.radialGradient(
+        0f to Color.White.copy(strength), .30f to Color.White.copy(.78f * strength),
+        1f to Color.White.copy(0f), center = light, radius = rect.height * spread)
+    val edge = rect.deflate(1.2.dp.toPx())
+    val width = if (bloom) 3.5f else if (lens) 1.65f else 1f
+    drawRoundRect(brush, edge.topLeft, edge.size, CornerRadius(min(edge.width, edge.height) / 2),
+        style = Stroke(width.dp.toPx()))
+}
+
+private fun DrawScope.drawBloom(layer: GraphicsLayer?, lights: DrawScope.() -> Unit) {
+    if (layer == null) {
+        // Older Android releases have no RenderEffect. Use a soft, wider reflection.
+        drawContext.canvas.saveLayer(Rect(Offset.Zero, size).inflate(12.dp.toPx()), Paint().apply { alpha = .30f })
+        lights()
+        drawContext.canvas.restore()
+        return
+    }
+    val inset = 12.dp.roundToPx()
+    layer.record(androidx.compose.ui.unit.Density(density, fontScale), layoutDirection, IntSize(size.width.roundToInt() + inset * 2, size.height.roundToInt() + inset * 2)) {
+        translate(inset.toFloat(), inset.toFloat()) { lights() }
+    }
+    translate(-inset.toFloat(), -inset.toFloat()) { drawLayer(layer) }
 }

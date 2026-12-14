@@ -10,14 +10,13 @@
  *   2. 认证：使用 token 验证请求合法性
  *   3. 权限控制：白名单机制限制可执行的操作
  *   4. 并发处理：fork 子进程处理每个请求
- *   5. 网络监控：启动时自动启动网络监控进程
  *
  * 通信协议：AGHCTL/1
  *   请求格式：<protocol> <token> <action> [argument]
  *   响应格式：<protocol> <exit_code>\n<output>
  *
  * 编译方式：
- *   aarch64-linux-android26-clang -Oz -fPIE -pie -fstack-protector-strong \
+ *   aarch64-linux-android24-clang -Oz -fPIE -pie -fstack-protector-strong \
  *     -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -s -o aghbridge aghbridge.c
  *
  * ==============================================================================
@@ -56,34 +55,6 @@ static const char *protocol = "AGHCTL/1";
 #error "BRIDGE_TOKEN must be defined at compile time (see build.ps1)"
 #endif
 static const char *token = BRIDGE_TOKEN;
-
-/* ==============================================================================
- * 网络监控进程
- * ============================================================================== */
-
-/*
- * start_network_monitor - 启动网络监控子进程
- *
- * 功能：fork 一个子进程执行 aghctl network-watch
- *       该子进程会持续监控网络状态，当检测到网络异常时触发故障保护
- *
- * 特殊处理：
- *   - 使用 PR_SET_PDEATHSIG 确保父进程退出时子进程也退出
- *   - 检查父进程是否为 init（孤儿进程），如果是则自行退出
- *   - 设置进程名为 "aghnetwatch" 便于识别
- */
-static void start_network_monitor(void) {
-    const char *ctl = getenv("AGH_CTL");
-    pid_t pid;
-    if (ctl == NULL || ctl[0] == '\0') ctl = "/data/adb/modules/adguardhome/system/bin/aghctl";
-    pid = fork();
-    if (pid != 0) return;                                       /* 父进程直接返回 */
-    prctl(PR_SET_PDEATHSIG, SIGTERM);                          /* 父进程退出时收到 SIGTERM */
-    if (getppid() == 1) _exit(0);                              /* 已是孤儿进程，退出 */
-    prctl(PR_SET_NAME, "aghnetwatch", 0, 0, 0);               /* 设置进程名 */
-    execl("/system/bin/sh", "sh", ctl, "network-watch", (char *) NULL);
-    _exit(127);                                                /* exec 失败 */
-}
 
 /* ==============================================================================
  * 网络通信辅助函数
@@ -141,7 +112,6 @@ static void send_error(int fd, int code, const char *message) {
  * 支持的操作：
  *   - 服务控制：start, stop, restart, status, rules, recover
  *   - 过滤器：filter-seed, factory-rules
- *   - 网络故障：network-failsafe, network-alert, network-alert-ack
  *   - 代理兼容：proxy-enable, proxy-disable, proxy-status, proxy-sync,
  *                proxy-paths, proxy-path-add, proxy-path-delete,
  *                proxy-subscription, proxy-subscription-set,
@@ -151,12 +121,12 @@ static void send_error(int fd, int code, const char *message) {
  */
 static int valid_action(const char *action) {
     static const char *actions[] = {
+        "apps-get", "apps-profiles", "apps-add", "apps-remove",
         "start", "stop", "restart", "status", "rules", "recover", "filter-seed", "factory-rules",
-        "network-failsafe", "network-alert", "network-alert-ack",
         "proxy-enable", "proxy-disable", "proxy-status", "proxy-sync",
         "proxy-paths", "proxy-path-add", "proxy-path-delete",
         "proxy-subscription", "proxy-subscription-set", "proxy-subscription-apply",
-        "proxy-subscription-delete", "logs-clean", "logs-export", "port-set", "port-get"
+        "proxy-subscription-delete", "supervisor-start", "diagnose", "logs-clean", "logs-export", "port-set", "port-get"
     };
     size_t i;
     for (i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
@@ -266,6 +236,13 @@ static int valid_argument(const char *action, const char *argument) {
     if (strcmp(action, "proxy-subscription-set") == 0 ||
         strcmp(action, "proxy-subscription-apply") == 0) {
         return argument_is_safe_subscription(argument);
+    }
+    if (strcmp(action, "apps-add") == 0 || strcmp(action, "apps-remove") == 0) {
+        size_t n = strspn(argument, "0123456789");
+        if (!n || n > 10 || argument[n] != ':') return 0;
+        const char *pkg = argument + n + 1;
+        size_t len = strlen(pkg);
+        return len && len <= 255 && strspn(pkg, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") == len;
     }
     if (argument_contains_unsafe_char(argument)) return 0;
     if (strcmp(action, "proxy-path-add") == 0 || strcmp(action, "proxy-path-delete") == 0) {
@@ -490,6 +467,7 @@ static void handle_client(int fd) {
     if ((strcmp(action, "proxy-path-add") == 0 || strcmp(action, "proxy-path-delete") == 0 ||
          strcmp(action, "proxy-subscription-set") == 0 ||
          strcmp(action, "proxy-subscription-apply") == 0 ||
+         strcmp(action, "apps-add") == 0 || strcmp(action, "apps-remove") == 0 ||
          strcmp(action, "port-set") == 0) != (fields == 4)) {
         send_error(fd, 64, "invalid control action argument");
         return;
@@ -516,9 +494,8 @@ static void handle_client(int fd) {
  *   1. 忽略 SIGPIPE（避免写入已关闭连接时崩溃）
  *   2. 忽略 SIGCHLD（自动回收子进程，避免僵尸进程）
  *   3. 设置进程名为 "aghbridge"
- *   4. 启动网络监控子进程
- *   5. 创建 TCP 服务器监听 127.0.0.1:3001
- *   6. 循环接受连接，fork 子进程处理每个请求
+ *   4. 创建 TCP 服务器监听 127.0.0.1:3001
+ *   5. 循环接受连接，fork 子进程处理每个请求
  *
  * 安全设计：
  *   - 仅监听回环地址（127.0.0.1），不暴露到网络
@@ -537,9 +514,6 @@ int main(void) {
 
     /* 设置进程名 */
     prctl(PR_SET_NAME, "aghbridge", 0, 0, 0);
-
-    /* 启动网络监控子进程 */
-    start_network_monitor();
 
     /* 创建 TCP socket */
     server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -585,3 +559,4 @@ int main(void) {
         close(client);                                         /* 父进程关闭客户端 socket */
     }
 }
+

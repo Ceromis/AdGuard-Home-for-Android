@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.adguardhome.android.ui.LocalThemeSettings
 import com.adguardhome.android.ui.UiStyle
+import com.adguardhome.android.ui.blockContainerColor
 
 @Composable
 fun LiveIslandSettingsPage() {
@@ -168,7 +169,7 @@ private fun SettingsColumn(content: androidx.compose.foundation.lazy.LazyListSco
 
 @Composable
 private fun ManagerCardLocal(title: String, text: String = "", content: (@Composable () -> Unit)? = null) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+    Card(colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) {
         Column(
             Modifier.fillMaxWidth().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

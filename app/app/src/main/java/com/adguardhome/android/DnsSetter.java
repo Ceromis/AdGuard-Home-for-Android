@@ -12,6 +12,10 @@ public final class DnsSetter {
 
     public static void main(String[] args) throws Exception {
         System.out.println("dnssetter: start");
+        if (args.length == 1 && "--check".equals(args[0])) {
+            System.out.println("dnssetter: ready");
+            return;
+        }
         if (args.length < 1) throw new IllegalArgumentException("netId is required");
         int netId = Integer.parseInt(args[0]);
         System.out.println("dnssetter: netId=" + netId);

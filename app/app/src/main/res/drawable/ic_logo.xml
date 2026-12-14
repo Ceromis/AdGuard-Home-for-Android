@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 与应用内"关于"页一致的图标:浅蓝圆角底 + 蓝色盾牌 -->
+    <path
+        android:fillColor="#E8F1FF"
+        android:pathData="M26,6 L82,6 C93,6 102,15 102,26 L102,82 C102,93 93,102 82,102 L26,102 C15,102 6,93 6,82 L6,26 C6,15 15,6 26,6 Z" />
+    <path
+        android:fillColor="#0067C0"
+        android:pathData="M54,20 L86,33 L86,56 C86,74 72,86 54,94 C36,86 22,74 22,56 L22,33 Z" />
+</vector>

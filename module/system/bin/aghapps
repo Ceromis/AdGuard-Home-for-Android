@@ -1,0 +1,153 @@
+#!/system/bin/sh
+# Sourced by aghctl under the existing control lock. No extra polling or daemon.
+APP_LIST=$DATA_DIR/dns-apps.list
+APP_MARK=$DATA_DIR/work/dns-apps.active
+APP_CHECK=$DATA_DIR/work/dns-apps.checked
+
+app_packages() {
+  cmd package list packages -U --user "$1" 2>/dev/null |
+    awk -v user="$1" '/^package:/ && $NF ~ /^uid:[0-9]+$/ {
+      sub(/^package:/,"",$1); sub(/^uid:/,"",$NF)
+      id=$NF%100000
+      if(int($NF/100000)==user && id>=10000 && id<=19999) print $NF ":" $1
+    }'
+}
+
+app_profiles() {
+  local profile
+  for profile in $(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9]*\):.*/\1/p'); do
+    {
+      cmd package list packages -s --user "$profile" 2>/dev/null | sed 's/^package:/sys /'
+      app_packages "$profile"
+    } | awk '/^sys /{systemPkg[$2]=1; next} {split($0,p,":"); print ((p[2] in systemPkg)?"sys ":"") $0}'
+  done
+  return 0
+}
+
+app_status() {
+  if ! is_running; then echo stopped
+  elif [ ! -s "$APP_LIST" ]; then echo empty
+  elif [ -s "$APP_MARK" ]; then echo active
+  else echo paused; fi
+  [ ! -s "$APP_LIST" ] || cat "$APP_LIST"
+}
+
+# Only install rules for identities confirmed by Android's package manager.
+app_validate() {
+  local stamp profile tmp=$APP_CHECK.$$
+  [ -s "$APP_LIST" ] || return 0
+  stamp=$(stat -c '%i:%Y:%s' /data/system/packages.list 2>/dev/null)
+  if [ -n "$stamp" ] && [ -f "$APP_CHECK" ] && [ "$(cat "$APP_CHECK")" = "$stamp" ]; then return 0; fi
+  : > "$tmp" || return 1
+  for profile in $(awk -F: '{print int($1/100000)}' "$APP_LIST" | sort -u); do
+    app_packages "$profile" > "$tmp.pkgs"
+    if [ ! -s "$tmp.pkgs" ]; then
+      # Never silently forget selections when PackageManager is still starting.
+      if pm list users 2>/dev/null | grep -q "UserInfo{$profile:"; then
+        rm -f "$tmp" "$tmp.pkgs"; return 1
+      fi
+      if ! pm list users 2>/dev/null | grep -q 'UserInfo{0:'; then
+        rm -f "$tmp" "$tmp.pkgs"; return 1
+      fi
+      continue
+    fi
+    awk 'NR==FNR{known[$0]=1;next} ($0 in known){print}' "$tmp.pkgs" "$APP_LIST" >> "$tmp" || return 1
+  done
+  rm -f "$tmp.pkgs"
+  chmod 600 "$tmp" && mv -f "$tmp" "$APP_LIST" || return 1
+  echo "$stamp" > "$APP_CHECK"
+}
+
+app_edit() {
+  local key=$2 uid tmp=$APP_LIST.$$
+  uid=${key%%:*}
+  case "$uid" in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "${#uid}" -le 9 ] && [ "$((uid%100000))" -ge 10000 ] && [ "$((uid%100000))" -le 19999 ] || return 1
+  app_packages "$((uid/100000))" | grep -Fxq "$key" || { echo "应用身份已变更，请刷新"; return 1; }
+  umask 077
+  mkdir -p "$DATA_DIR/work" || return 1
+  : > "$tmp" || return 1
+  if [ -s "$APP_LIST" ]; then
+    awk -F: -v id="$uid" '$1!=id' "$APP_LIST" > "$tmp" || return 1
+  fi
+  if [ "$1" = apps-add ]; then
+    echo "$key" >> "$tmp" || return 1
+  fi
+  mv -f "$tmp" "$APP_LIST" || return 1
+  rm -f "$APP_CHECK"
+  if is_running; then
+    app_clear || { echo "清理旧规则失败"; return 1; }
+    resolver_sync >/dev/null || log "app list saved; DNS route pending"
+  fi
+  app_status
+}
+
+# Addresses on loopback must still go to the local service, never to an empty port.
+app_chain() {
+  local tool=$1 table=$2 chain=$3 ids=$4 uid existing
+  shift 4
+  existing=$("$tool" -w 2 -t "$table" -S "$chain" 2>/dev/null) || {
+    [ "$chain" != AGH_DNS ] && return 0
+    return 1
+  }
+  for uid in $(printf '%s\n' "$existing" | awk '/--uid-owner/ && /-j RETURN/ {for(i=1;i<NF;i++) if($i=="--uid-owner" && $(i+1)+0>=10000) print $(i+1)}'); do
+    "$tool" -w 2 -t "$table" -D "$chain" "$@" -m owner --uid-owner "$uid" -j RETURN || return 1
+  done
+  for uid in $ids; do
+    "$tool" -w 2 -t "$table" -I "$chain" 1 "$@" -m owner --uid-owner "$uid" -j RETURN || return 1
+  done
+  return 0
+}
+
+app_chains() {
+  local ids=$1 failed=0
+  app_chain "$IPTABLES" nat AGH_DNS "$ids" ! -d 127.0.0.0/8 || failed=1
+  app_chain "$IP6TABLES" nat AGH_DNS6 "$ids" ! -d ::1/128 || failed=1
+  app_chain "$IP6TABLES" filter AGH_DNS6_BLOCK "$ids" || failed=1
+  app_chain "$IPTABLES" filter AGH_DNS_BYPASS "$ids" || failed=1
+  app_chain "$IP6TABLES" filter AGH_DNS_BYPASS "$ids" || failed=1
+  return "$failed"
+}
+
+app_clear() {
+  [ -f "$APP_MARK" ] || return 0
+  app_chains "" || return 1
+  state_set resolver_active 0 || return 1
+  rm -f "$APP_MARK"
+}
+
+app_route() {
+  local snapshot=$1 netid=$2 servers="" server ids signature proto
+  [ -s "$APP_LIST" ] || return 1
+  app_validate && [ -s "$APP_LIST" ] || return 1
+  # A proxy can lose the original identity. Don't exempt the proxy UID by default.
+  grep -Eq 'NetworkAgentInfo.*(ni\{VPN.*CONNECTED|Transports: VPN)' "$snapshot" && return 1
+  dns_redirect_installed || return 1
+  "$IPTABLES" -w 2 -t nat -C OUTPUT -p tcp -m tcp --dport 53 -j AGH_DNS >/dev/null 2>&1 || return 1
+  for server in $(active_network_servers "$snapshot" "$netid"); do
+    is_usable_dns "$server" || continue
+    case "$server" in *[!0-9.]*|''|180.184.1.1|180.184.2.2) continue ;; esac
+    servers="$servers $server"
+  done
+  [ -n "$servers" ] || return 1
+  # Check the actual redirect, not only the OUTPUT jump.
+  for proto in udp tcp; do
+    "$IPTABLES" -w 2 -t nat -C AGH_DNS -p "$proto" -m "$proto" --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 || return 1
+  done
+  ids=$(cut -d: -f1 "$APP_LIST" | sort -nu | tr '\n' ' ')
+  [ -n "$ids" ] || return 1
+  signature="$netid|$servers|$ids"
+  if [ -s "$APP_MARK" ] && [ "$(cat "$APP_MARK")" = "$signature" ] && [ "$(state_active)" = 1 ]; then
+    return 0
+  fi
+  if resolver_state_exists && [ "$(state_network_id)" != "$netid" ]; then
+    return 1
+  fi
+  resolver_snapshot "$snapshot" "$netid" && resolver_mark_active || return 1
+  : > "$APP_MARK" || return 1
+  app_chains "$ids" && resolver_call "$netid" $servers || return 1
+  echo "$signature" > "$APP_MARK" || return 1
+  iptables_fallback_clear
+  log "per-app DNS routing enabled for network $netid"
+  return 0
+}

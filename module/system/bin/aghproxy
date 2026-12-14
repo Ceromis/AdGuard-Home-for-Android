@@ -63,14 +63,23 @@ acquire_proxy_lock() {
 }
 
 editor_helper() {
-  local bundled=$MODDIR/system/etc/agh-dns-helper.apk
+  local bundled=$MODDIR/system/etc/agh-dns-helper.apk pkg path
   if [ -n "$HELPER_APK" ] && [ -f "$HELPER_APK" ] && [ -n "$APP_PROCESS" ]; then
     return 0
   fi
   if [ -f "$bundled" ]; then
     HELPER_APK=$bundled
   else
-    HELPER_APK=$(pm path com.adguardhome.android 2>/dev/null | sed -n 's/^package://p' | sed -n '1p')
+    # 模块安装成功后打包的 APK 会被删除以节省空间,这里按当前主包名与旧包名
+    # 依次查找已安装的管理器;root 上下文里 pm path 需要显式 --user 0 才能取到路径。
+    for pkg in com.adguardhome.android.standard com.adguardhome.android; do
+      path=$(pm path --user 0 "$pkg" 2>/dev/null | sed -n 's/^package://p' | sed -n '1p')
+      [ -n "$path" ] || path=$(pm path "$pkg" 2>/dev/null | sed -n 's/^package://p' | sed -n '1p')
+      if [ -n "$path" ] && [ -f "$path" ]; then
+        HELPER_APK=$path
+        break
+      fi
+    done
   fi
   [ -n "$HELPER_APK" ] && [ -f "$HELPER_APK" ] || return 1
   if [ -x /system/bin/app_process64 ]; then
@@ -112,12 +121,13 @@ file_key() {
 }
 
 write_state() {
-  local meta=$1 path=$2 backup=$3 patched=$4 group=$5 temp=$meta.tmp.$$
+  local meta=$1 path=$2 backup=$3 patched=$4 group=$5 sub=$6 temp=$meta.tmp.$$
   {
     echo "path=$path"
     echo "backup=$backup"
     echo "patched=$patched"
     echo "group=$group"
+    echo "sub=$sub"
   } > "$temp" || return 1
   chmod 600 "$temp"
   mv "$temp" "$meta"
@@ -166,12 +176,17 @@ remove_registered_path() {
 }
 
 apply_one() {
-  local file=$1 group=$2 source=${3:-auto} register=${4:-1} check key backup meta output patched was_running=0 current previous_patched ownership context
+  local file=$1 group=$2 source=${3:-auto} register=${4:-1} check key backup meta output patched was_running=0 current previous_patched ownership context marker
   [ -f "$file" ] || return 0
   check=$(editor_call check "$file" 2>> "$LOG_FILE") || return 0
   DETECTED=$((DETECTED + 1))
   [ "$register" = 0 ] || register_path "$source" "$group" "$file" || return 1
   if [ "$check" != "needs-change" ]; then
+    # 已经是兼容状态:记录内容指纹,后续监督周期直接跳过昂贵的完整检查。
+    key=$(file_key "$file") 2>/dev/null || return 0
+    mkdir -p "$STATE_DIR/compatible" 2>/dev/null
+    marker=$STATE_DIR/compatible/$key
+    printf '%s\n' "$(hash_file "$file")" > "$marker" 2>/dev/null && chmod 600 "$marker" 2>/dev/null
     return 0
   fi
   group_running "$group" && was_running=1
@@ -200,24 +215,24 @@ apply_one() {
     return 1
   fi
   patched=$(hash_file "$file") || return 1
-  write_state "$meta" "$file" "$backup" "$patched" "$group" || return 1
+  write_state "$meta" "$file" "$backup" "$patched" "$group" "$(subscription_signature)" || return 1
   log "adapted proxy config for redir-host: $file"
-  if [ "$was_running" = 1 ]; then
-    case "$group" in
-      box_bll) CHANGED_BOX_BLL=1 ;;
-      box) CHANGED_BOX=1 ;;
-      clash) CHANGED_CLASH=1 ;;
-      clash_module) CHANGED_CLASH_MODULE=1 ;;
-      cmfa_alpha|cmfa_meta) reload_android_profile "$group" "$file" ;;
-      clash_android) reload_android_profile "$group" "$file" ;;
-    esac
-  fi
+  # 模块类代理只在运行中重启;Android 应用按路径推导包名,广播通知重新载入。
+  case "$group" in
+    box_bll) [ "$was_running" = 1 ] && CHANGED_BOX_BLL=1 ;;
+    box) [ "$was_running" = 1 ] && CHANGED_BOX=1 ;;
+    clash) [ "$was_running" = 1 ] && CHANGED_CLASH=1 ;;
+    clash_module) [ "$was_running" = 1 ] && CHANGED_CLASH_MODULE=1 ;;
+    app) reload_android_config "$file" ;;
+  esac
 }
 
 process_pattern() {
   local group=$1 pattern=$2 file
   for file in $pattern; do
-    [ -f "$file" ] && apply_one "$file" "$group" auto
+    [ -f "$file" ] || continue
+    config_needs_scan "$file" || continue
+    apply_one "$file" "$group" auto
   done
 }
 
@@ -228,12 +243,14 @@ process_manual_paths() {
   while IFS="$tab" read -r source group path; do
     [ "$source" = manual ] || continue
     if [ -f "$path" ]; then
-      apply_one "$path" custom manual
+      config_needs_scan "$path" && apply_one "$path" custom manual
     elif [ -d "$path" ]; then
       list=$STATE_DIR/manual-find.$$
       find "$path" -type f \( -name '*.yaml' -o -name '*.yml' \) 2>/dev/null > "$list"
       while IFS= read -r file; do
-        [ -f "$file" ] && apply_one "$file" custom manual 0
+        [ -f "$file" ] || continue
+        config_needs_scan "$file" || continue
+        apply_one "$file" custom manual 0
       done < "$list"
       rm -f "$list"
     fi
@@ -321,117 +338,113 @@ box_config_path() {
 process_box_root() {
   local group=$1 root=$2 configured pattern
   configured=$(box_config_path "$root" 2>/dev/null)
-  [ -z "$configured" ] || apply_one "$configured" "$group" auto
+  [ -z "$configured" ] || config_needs_scan "$configured" || apply_one "$configured" "$group" auto
   for pattern in "$root"/mihomo/*.yaml "$root"/mihomo/*.yml \
       "$root"/clash/*.yaml "$root"/clash/*.yml; do
     [ -f "$pattern" ] || continue
     [ "$pattern" = "$configured" ] && continue
+    config_needs_scan "$pattern" || continue
     apply_one "$pattern" "$group" auto
   done
 }
 
-android_vpn_running() {
-  local package=$1 uid
-  pgrep -f "$package" >/dev/null 2>&1 || return 1
-  uid=$(pm list packages -U "$package" 2>/dev/null | sed -n 's/.* uid:\([0-9][0-9]*\).*/\1/p' | sed -n '1p')
-  case "$uid" in ''|*[!0-9]*) return 1 ;; esac
-  # Inspect actual network agents only.  Connectivity callback registrations
-  # contain both the package name and "Transports: VPN" even while the VPN is
-  # stopped, which previously made a background app process look active.
-  dumpsys connectivity 2>/dev/null | awk -v uid="$uid" '
-    index($0, "NetworkAgentInfo{network{") {
-      if (index($0, "Transports: VPN") && index($0, "OwnerUid: " uid)) found=1
-    }
-    END { exit found ? 0 : 1 }
-  '
-}
+# 代理兼容采用"订阅链接驱动":启用兼容并保存订阅后,直接扫描固定配置位置
+# (box / box_bll / Clash 模块 / Android 代理应用的导入配置)改写 DNS 指向,
+# 不再依赖"代理是否在运行"或应用包名白名单,换成代理模块(不用代理 App)也能工作。
 
-proxy_group_active() {
-  case "$1" in
-    cmfa_alpha) android_vpn_running com.github.metacubex.clash.alpha ;;
-    cmfa_meta) android_vpn_running com.github.metacubex.clash.meta ;;
-    clash_android) android_vpn_running com.github.kr328.clash ;;
-    box_bll|box|clash|clash_module) group_running "$1" ;;
-    custom) any_supported_proxy_active ;;
+# app_package_for_path - 从 Android 代理配置路径推导所属应用包名。
+app_package_for_path() {
+  local path=$1 package
+  case "$path" in
+    /data/user/0/*/files/imported/*|/data/data/*/files/imported/*) ;;
     *) return 1 ;;
   esac
+  package=${path#/data/user/0/}
+  package=${package#/data/data/}
+  package=${package%%/*}
+  [ -n "$package" ] || return 1
+  printf '%s\n' "$package"
 }
 
-any_supported_proxy_active() {
-  local group
-  for group in box_bll box clash clash_module cmfa_alpha cmfa_meta clash_android; do
-    proxy_group_active "$group" && return 0
-  done
-  return 1
-}
-
-active_proxy_groups() {
-  local group
-  for group in box_bll box clash clash_module cmfa_alpha cmfa_meta clash_android; do
-    proxy_group_active "$group" && echo "$group"
-  done
-}
-
-config_candidates_available() {
-  local file source group path tab
-  for file in "$BOX_BLL_ROOT"/mihomo/*.yaml "$BOX_BLL_ROOT"/mihomo/*.yml \
-      "$BOX_BLL_ROOT"/clash/*.yaml "$BOX_BLL_ROOT"/clash/*.yml \
-      "$BOX_ROOT"/mihomo/*.yaml "$BOX_ROOT"/mihomo/*.yml \
-      "$BOX_ROOT"/clash/*.yaml "$BOX_ROOT"/clash/*.yml \
-      "$CLASH_ROOT"/*.yaml "$CLASH_ROOT"/*.yml \
-      /data/media/0/Android/Clash/*.yaml /data/media/0/Android/Clash/*.yml; do
-    [ -f "$file" ] && return 0
-  done
-  [ -f "$PATHS_FILE" ] || return 1
-  tab=$(printf '\t')
-  while IFS="$tab" read -r source group path; do
-    [ "$source" = manual ] && { [ -f "$path" ] || [ -d "$path" ]; } && return 0
-  done < "$PATHS_FILE"
-  return 1
-}
-
-android_package() {
-  case "$1" in
-    cmfa_alpha) echo com.github.metacubex.clash.alpha ;;
-    cmfa_meta) echo com.github.metacubex.clash.meta ;;
-    clash_android) echo com.github.kr328.clash ;;
-    *) return 1 ;;
-  esac
-}
-
-reload_android_profile() {
-  local group=$1 file=$2 package uuid
-  package=$(android_package "$group") || return 0
+# reload_android_config - 通知被改写的 Android 代理应用重新载入配置。
+reload_android_config() {
+  local file=$1 package uuid
+  package=$(app_package_for_path "$file") || return 0
   uuid=${file%/config.yaml}
   uuid=${uuid##*/}
   case "$uuid" in
     ????????-????-????-????-????????????) ;;
     *) log "cannot reload Android proxy profile with invalid UUID: $file"; return 0 ;;
   esac
-  # The service listens for this private broadcast and reloads the active
-  # profile in place.  group_running() is checked by the caller, so this never
-  # starts a stopped proxy app or toggles its VPN service.
+  # 应用没在运行时不必唤醒它,下次启动自然读取新配置。
+  pgrep -f "$package" >/dev/null 2>&1 || return 0
   am broadcast --user 0 -a "$package.intent.action.PROFILE_CHANGED" -p "$package" \
     --es uuid "$uuid" >/dev/null 2>&1 || log "Android proxy profile reload failed: $package $uuid"
 }
 
-reload_android_profile_if_needed() {
-  local group=$1 file=$2 key hash marker temp
-  key=$(file_key "$file") || return 1
-  hash=$(hash_file "$file") || return 1
-  marker=$RELOAD_STATE_DIR/$key.state
-  [ -f "$marker" ] && [ "$(cat "$marker" 2>/dev/null)" = "$hash" ] && return 0
-  reload_android_profile "$group" "$file" || return 1
-  mkdir -p "$RELOAD_STATE_DIR" || return 1
-  temp=$marker.tmp.$$
-  printf '%s\n' "$hash" > "$temp" || return 1
-  chmod 600 "$temp"
-  mv "$temp" "$marker"
+# process_android_apps - 结构扫描所有应用的导入配置,不按包名白名单筛选。
+process_android_apps() {
+  local dir file
+  for dir in /data/user/0/*/files/imported; do
+    [ -d "$dir" ] || continue
+    for file in "$dir"/*/config.yaml; do
+      [ -f "$file" ] || continue
+      config_needs_scan "$file" || continue
+      apply_one "$file" app auto
+    done
+  done
+}
+
+# subscription_signature - 订阅链接指纹。
+subscription_signature() {
+  [ -s "$SUBSCRIPTION_FILE" ] || { printf 'none\n'; return 0; }
+  hash_file "$SUBSCRIPTION_FILE" 2>/dev/null || printf 'none\n'
+}
+
+# subscription_changed - 订阅链接发生变化时返回 0(需要整轮重新校验配置)。
+subscription_changed() {
+  local marker=$STATE_DIR/subscription.sig now
+  now=$(subscription_signature)
+  if [ ! -f "$marker" ] || [ "$(cat "$marker" 2>/dev/null)" != "$now" ]; then
+    printf '%s\n' "$now" > "$marker" 2>/dev/null
+    chmod 600 "$marker" 2>/dev/null
+    return 0
+  fi
+  return 1
+}
+
+# config_needs_scan - 判断配置是否需要走完整的 check/apply。
+# 内容没变且已接管(或已确认无需改写)时直接跳过,避免监督循环每 3 秒
+# 为每个配置启动一次 app_process。
+config_needs_scan() {
+  local file=$1 key meta marker recorded current
+  [ "$FORCE_SCAN" = 1 ] && return 0
+  key=$(file_key "$file") || return 0
+  current=$(hash_file "$file") || return 0
+  marker=$STATE_DIR/compatible/$key
+  if [ -f "$marker" ] && [ "$(cat "$marker" 2>/dev/null)" = "$current" ]; then
+    DETECTED=$((DETECTED + 1))
+    return 1
+  fi
+  meta=$STATE_DIR/state/$key.state
+  [ -f "$meta" ] || return 0
+  recorded=$(sed -n 's/^patched=//p' "$meta" | sed -n '1p')
+  [ -n "$recorded" ] || return 0
+  if [ "$current" = "$recorded" ]; then
+    DETECTED=$((DETECTED + 1))
+    return 1
+  fi
+  return 0
+}
+
+# managed_signature - 已接管配置集合的指纹,用于判断是否需要刷新拦截规则。
+managed_signature() {
+  ls -1 "$STATE_DIR/state" 2>/dev/null | sort | tr '\n' ' '
 }
 
 android_profile_url() {
-  local group=$1 file=$2 package uuid database
-  package=$(android_package "$group") || return 0
+  local file=$1 package uuid database
+  package=$(app_package_for_path "$file") || return 0
   uuid=${file%/config.yaml}
   uuid=${uuid##*/}
   case "$uuid" in ????????-????-????-????-????????????) ;; *) return 0 ;; esac
@@ -443,16 +456,12 @@ android_profile_url() {
 }
 
 sync_configs() {
-  local active_groups
+  local meta managed=0
   [ -f "$ENABLED_FILE" ] || { echo disabled; return 0; }
-  active_groups=$(active_proxy_groups)
-  if [ -z "$active_groups" ] && ! config_candidates_available; then
-    rm -f "$ACTIVE_FILE"
-    echo 0 > "$STATE_DIR/detected"
-    echo waiting-for-proxy
-    return 0
-  fi
   editor_helper || { log "proxy compatibility helper is unavailable"; echo helper-unavailable; return 1; }
+  # 订阅链接变化时强制整轮重新校验(把新链接写进代理配置);否则走快速跳过。
+  FORCE_SCAN=0
+  subscription_changed && FORCE_SCAN=1
   DETECTED=0
   process_box_root box_bll "$BOX_BLL_ROOT"
   process_box_root box "$BOX_ROOT"
@@ -460,41 +469,34 @@ sync_configs() {
   process_pattern clash "$CLASH_ROOT/*.yml"
   process_pattern clash_module '/data/media/0/Android/Clash/*.yaml'
   process_pattern clash_module '/data/media/0/Android/Clash/*.yml'
-  proxy_group_active cmfa_alpha && process_pattern cmfa_alpha '/data/user/0/com.github.metacubex.clash.alpha/files/imported/*/config.yaml'
-  proxy_group_active cmfa_meta && process_pattern cmfa_meta '/data/user/0/com.github.metacubex.clash.meta/files/imported/*/config.yaml'
-  proxy_group_active clash_android && process_pattern clash_android '/data/user/0/com.github.kr328.clash/files/imported/*/config.yaml'
+  process_android_apps
   process_manual_paths
   echo "$DETECTED" > "$STATE_DIR/detected"
   chmod 600 "$STATE_DIR/detected" 2>/dev/null
   restart_changed
-  if [ "$DETECTED" -gt 0 ] && [ -n "$active_groups" ]; then
-    printf '%s\n' "$active_groups" > "$ACTIVE_FILE"
-    chmod 600 "$ACTIVE_FILE"
-    echo "active detected=$DETECTED"
-  elif [ "$DETECTED" -gt 0 ]; then
-    rm -f "$ACTIVE_FILE"
-    echo "waiting detected=$DETECTED"
+  for meta in "$STATE_DIR"/state/*.state; do
+    [ -f "$meta" ] && managed=$((managed + 1))
+  done
+  if [ "$DETECTED" -gt 0 ]; then
+    printf 'adapted\n' > "$ACTIVE_FILE" 2>/dev/null
+    chmod 600 "$ACTIVE_FILE" 2>/dev/null
+    echo "active detected=$DETECTED managed=$managed"
   else
     rm -f "$ACTIVE_FILE"
-    echo no-supported-config
+    echo waiting-for-proxy
   fi
 }
 
 watch_compat() {
-  local active_groups previous
+  local before after
   [ -f "$ENABLED_FILE" ] || { echo disabled; return 0; }
-  active_groups=$(active_proxy_groups)
-  previous=$(cat "$ACTIVE_FILE" 2>/dev/null)
-  if [ -z "$active_groups" ]; then
-    # Preserve adapted files across transient proxy restarts.  Explicit
-    # disable/stop still calls restore_configs through suspend_compat.
-    rm -f "$ACTIVE_FILE"
-    echo waiting-for-proxy
-    return 0
-  fi
-  if [ "$active_groups" != "$previous" ]; then
-    log "proxy runtime changed; applying compatibility: $(printf '%s' "$active_groups" | tr '\n' ' ')"
-    sync_configs
+  # 订阅链接驱动:每个周期都校准一次,配置被代理改回去会自动重新接管。
+  # 只有接管集合发生变化时才输出 active,避免监督循环反复重装拦截规则。
+  before=$(managed_signature)
+  sync_configs >/dev/null 2>&1
+  after=$(managed_signature)
+  if [ "$after" != "$before" ]; then
+    echo "active detected=$(cat "$STATE_DIR/detected" 2>/dev/null)"
   else
     echo steady-active
   fi
@@ -521,15 +523,13 @@ restore_configs() {
         rm -f "$meta" "$backup"
         restored=$((restored + 1))
         log "restored proxy config: $path"
-        if proxy_group_active "$group"; then
-          case "$group" in
-            box_bll) CHANGED_BOX_BLL=1 ;;
-            box) CHANGED_BOX=1 ;;
-            clash) CHANGED_CLASH=1 ;;
-          clash_module) CHANGED_CLASH_MODULE=1 ;;
-          cmfa_alpha|cmfa_meta|clash_android) reload_android_profile "$group" "$path" ;;
-          esac
-        fi
+        case "$group" in
+          box_bll) group_running box_bll && CHANGED_BOX_BLL=1 ;;
+          box) group_running box && CHANGED_BOX=1 ;;
+          clash) group_running clash && CHANGED_CLASH=1 ;;
+          clash_module) group_running clash_module && CHANGED_CLASH_MODULE=1 ;;
+          app|custom) reload_android_config "$path" ;;
+        esac
       }
     else
       skipped=$((skipped + 1))
@@ -616,15 +616,13 @@ restore_registered_path() {
       context=$(ls -Zd "$path" 2>/dev/null | awk '{print $1}')
       restore_backup_in_place "$backup" "$path" "$ownership" "$context" || return 1
       rm -f "$meta" "$backup"
-      if proxy_group_active "$group"; then
-        case "$group" in
-          box_bll) CHANGED_BOX_BLL=1 ;;
-          box) CHANGED_BOX=1 ;;
-          clash) CHANGED_CLASH=1 ;;
-          clash_module) CHANGED_CLASH_MODULE=1 ;;
-          cmfa_alpha|cmfa_meta|clash_android) reload_android_profile "$group" "$path" ;;
-        esac
-      fi
+      case "$group" in
+        box_bll) group_running box_bll && CHANGED_BOX_BLL=1 ;;
+        box) group_running box && CHANGED_BOX=1 ;;
+        clash) group_running clash && CHANGED_CLASH=1 ;;
+        clash_module) group_running clash_module && CHANGED_CLASH_MODULE=1 ;;
+        app|custom) reload_android_config "$path" ;;
+      esac
       log "restored removed proxy config path: $path"
     fi
   done
@@ -650,7 +648,7 @@ list_paths() {
     if [ -f "$path" ]; then
       urls=$({
         editor_call urls "$path" 2>/dev/null
-        case "$group" in cmfa_alpha|cmfa_meta|clash_android) android_profile_url "$group" "$path" ;; esac
+        case "$group" in app|custom) android_profile_url "$path" ;; esac
       } | sort -u)
     elif [ -d "$path" ]; then
       list=$STATE_DIR/list-find.$$
@@ -696,13 +694,10 @@ apply_subscription() {
   mkdir -p "$STATE_DIR" || return 1
   : > "$ENABLED_FILE" || return 1
   chmod 600 "$ENABLED_FILE"
-  if any_supported_proxy_active; then
-    if ! sync_configs; then
-      log "subscription saved; compatibility synchronization deferred after failure"
-      echo saved-sync-pending
-    fi
-  else
-    echo waiting-for-proxy
+  # 订阅链接驱动:保存后立即按链接改写已发现的代理配置,不做运行状态/包名检测。
+  if ! sync_configs; then
+    log "subscription saved; compatibility synchronization deferred after failure"
+    echo saved-sync-pending
   fi
   # The subscription is already durable.  A runtime adaptation failure is
   # retried by the one-second watcher and must not make the manager discard
@@ -731,7 +726,8 @@ status_compat() {
     for meta in "$STATE_DIR"/state/*.state; do [ -f "$meta" ] && managed=$((managed + 1)); done
   fi
   [ -s "$STATE_DIR/detected" ] && detected=$(cat "$STATE_DIR/detected" 2>/dev/null)
-  if [ -f "$ACTIVE_FILE" ]; then
+  # 兼容是否生效以"已接管配置数"为准,不再依赖代理运行状态检测。
+  if [ "$managed" -gt 0 ]; then
     echo "active detected=$detected managed=$managed mode=redir-host dns=$LOCAL_DNS"
   elif [ -f "$ENABLED_FILE" ]; then
     echo "waiting detected=$detected managed=$managed"

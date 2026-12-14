@@ -1,6 +1,7 @@
 package com.adguardhome.android
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +16,7 @@ import androidx.compose.ui.Modifier
 import com.adguardhome.android.liveisland.LiveIslandService
 import com.adguardhome.android.ui.AdGuardManager
 import com.adguardhome.android.ui.ManagerTheme
+import com.adguardhome.android.ui.ThemeBackground
 
 class ManagerActivity : ComponentActivity() {
     override fun onResume() {
@@ -28,6 +30,13 @@ class ManagerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 31) splashScreen.setOnExitAnimationListener { splash ->
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                splash.remove()
+            } else {
+                splash.animate().alpha(0f).setDuration(180).withEndAction { splash.remove() }.start()
+            }
+        }
         // 先发起通知权限请求,避免前台服务通知尚未被授权导致 silent fail。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -38,7 +47,10 @@ class ManagerActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             ManagerTheme {
+                // 根底色始终不透明,自定义背景图叠在其上;降低背景透明度时
+                // 透出的是主题底色而不是窗口黑底。
                 Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                    ThemeBackground()
                     AdGuardManager()
                 }
             }
@@ -53,3 +65,4 @@ class ManagerActivity : ComponentActivity() {
         }
     }
 }
+

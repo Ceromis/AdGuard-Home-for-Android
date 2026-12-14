@@ -30,7 +30,7 @@ public final class ModuleControlClient {
 
     public Result execute(String action, String argument) throws IOException {
         if (!isAllowedAction(action)) throw new IllegalArgumentException("Unsupported control action");
-        boolean requiresArgument = "proxy-path-add".equals(action) || "proxy-path-delete".equals(action)
+        boolean requiresArgument = "apps-add".equals(action) || "apps-remove".equals(action) || "proxy-path-add".equals(action) || "proxy-path-delete".equals(action)
                 || "proxy-subscription-set".equals(action) || "proxy-subscription-apply".equals(action)
                 || "port-set".equals(action);
         if (requiresArgument != (argument != null && !argument.isEmpty())) {
@@ -127,17 +127,17 @@ public final class ModuleControlClient {
     }
 
     private boolean isAllowedAction(String action) {
-        return "start".equals(action) || "stop".equals(action) || "restart".equals(action)
+        return "apps-add".equals(action) || "apps-remove".equals(action) || "apps-get".equals(action) || "apps-profiles".equals(action)
+                || "start".equals(action) || "stop".equals(action) || "restart".equals(action)
                 || "status".equals(action) || "rules".equals(action) || "recover".equals(action)
                 || "filter-seed".equals(action) || "factory-rules".equals(action)
-                || "network-alert".equals(action) || "network-alert-ack".equals(action)
                 || "proxy-enable".equals(action) || "proxy-disable".equals(action)
                 || "proxy-status".equals(action) || "proxy-sync".equals(action)
                 || "proxy-paths".equals(action) || "proxy-path-add".equals(action)
                 || "proxy-path-delete".equals(action) || "proxy-subscription".equals(action)
                 || "proxy-subscription-set".equals(action) || "proxy-subscription-apply".equals(action)
                 || "proxy-subscription-delete".equals(action)
-                || "logs-clean".equals(action) || "logs-export".equals(action)
+                || "supervisor-start".equals(action) || "diagnose".equals(action) || "logs-clean".equals(action) || "logs-export".equals(action)
                 || "port-set".equals(action) || "port-get".equals(action);
     }
 
