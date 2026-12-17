@@ -1,0 +1,160 @@
+! Title: Ceromis · 放行
+! Homepage: https://github.com/Ceromis/AdGuard-Home-for-Android/tree/main/rules
+! Version: 20261218.1
+! AdGuard Home DNS · 放行列表
+! Ceromis / AdGuard Home for Android · GPL-3.0
+! Based in part on https://github.com/liuzq2002/shiyi (95ce08587837cb51173976d6cc635efd08aac69c)
+!
+! MIT License
+!
+! Copyright (c) 2026 liuzq2002
+!
+! Permission is hereby granted, free of charge, to any person obtaining a copy
+! of this software and associated documentation files (the "Software"), to deal
+! in the Software without restriction, including without limitation the rights
+! to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+! copies of the Software, and to permit persons to whom the Software is
+! furnished to do so, subject to the following conditions:
+!
+! The above copyright notice and this permission notice shall be included in all
+! copies or substantial portions of the Software.
+!
+! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+! IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+! FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+! AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+! SOFTWARE.
+
+! Ceromis 自用补充
+@@||shouji.sogou.com^$important
+@@||rr*---sn-*.xn--ngstr-lra8j.com^$important
+@@||www.xn--sss604efuw.com^$important
+@@||xn--4gqx1hgtfdmt.com^$important
+@@||xn--ehqx7tcnnope.com^$important
+@@||xn--4gqu8tcnnope.com^$important
+@@||xn--vhq3x51dn9bivas49nfps.com^$important
+@@||xn--osvr71goa.com^$important
+@@||cdn-msp*.jmdanjonproxy.xyz^$important
+@@||xn--9swa.com^$important
+@@||xn--ehqx35aimmzwv.com^$important
+@@||pages-fast.m.taobao.com^$important
+
+! 拾遗合并规则
+@@||zhuanzhuan.com^$important
+@@||c.pc.qq.com^$important
+@@||sfp.safe.baidu.com^$important
+@@||dlswbr.baidu.com^$important
+@@||pull.yximgs.com^$important
+@@||s2.kskwai.com^$important
+@@||tpns.tencent.com^$important
+@@||cnlogs.umeng.com^$important
+@@||resolve.umeng.com^$important
+@@||cnlogs.umengcloud.com^$important
+@@||errnewlog.umeng.com^$important
+@@||auni.telecome.cn^$important
+@@||auni.unioncom.cc^$important
+@@||shuzilm.cn^$important
+@@||iyfbodn.com^$important
+@@||a0.app.xiaomi.com^$important
+@@||grpc.biliapi.net^$important
+@@||api.look.163.com^$important
+@@||dun.163.com^$important
+@@||mime.baidu.com^$important
+@@||saveu5-normal-lq.zijieapi.com^$important
+@@||ecombdimg.com^$important
+@@||mrn.meituan.net^$important
+@@||i.meituan.com^$important
+@@||mcc.inf.miui.com^$important
+@@||static.fengkongcloud.com^$important
+@@||ipassport.ele.me^$important
+@@||fin-ingress-ele.aliyuncs.com^$important
+@@||itunes.apple.com^$important
+@@||xp.apple.com^$important
+@@||music.apple.com^$important
+@@||jiaoyimao.com^$important
+@@||ws-keyboard.shouji.sogou.com^$important
+@@||img.shouji.sogou.com^$important
+@@||aiinput.shouji.sogou.com^$important
+@@||input.shouji.sogou.com^$important
+@@||api.shouji.sogou.com^$important
+@@||srv.android.shouji.sogou.com^$important
+@@|https://shouji.sogou.com^$important
+@@|http://shouji.sogou.com^$important
+@@||hpplay.cn^$important
+@@||toblog.ctobsnssdk.com^$important
+@@||*push.*^$important
+@@||article.zlink.toutiao.com^$important
+@@||v.110route.cn^$important
+@@||snowflake.qq.com^$important
+@@||game.weixin.qq.com^$important
+@@||szlong.weixin.qq.com^$important
+@@||fc.kejiweixun.com^$important
+@@||cstore.koubei.com^$important
+@@||imtt.dd.qq.com^$important
+@@||down-update.qq.com^$important
+@@||log.snssdk.com^$important
+@@||tnc3-alisc1.snssdk.com^$important
+@@||content-open.douyin.com^$important
+@@||prod-chat-kimi.tos-cn-beijing.volces.com^$important
+@@||quark.*^$important
+@@||download.uc.cn^$important
+@@||broccoli.uc.cn^$important
+@@||id-card.yun.cn^$important
+@@||*-api.uc.cn^$important
+@@||clouddrive-activity.uc.cn^$important
+@@||ucus.ucweb.com^$important
+@@||ynuf.alipay.com^$important
+@@||order.sm.cn^$important
+@@||*-album.uc.cn^$important
+@@||user-auth-server.uc.cn^$important
+@@||id.uc.cn^$important
+@@||drive.uc.cn^$important
+@@||smartcard.apps.coloros.com^$important
+@@||weather-api-cn.allawntech.com^$important
+@@||uland.taobao.com^$important
+@@||s.click.*.com^$important
+@@||www.iconfont.cn^$important
+@@||retcode.taobao.com^$important
+@@||report.dingtalk.com^$important
+@@||ac.opapp.cn^$important
+@@||acs-m.koubei.com^$important
+@@||c.umsns.com^$important
+@@||i.fotao9.com^$important
+@@||ccc-x.jd.com^$important
+@@||knicks.jd.com^$important
+@@||second-floor-pro.pf.jd.com^$important
+@@||tdid.m.qq.com^$important
+@@||capi.jingjianx.vip^$important
+@@||i.snssdk.com^$important
+@@||dig.bdurl.net^$important
+@@||img.ssl.msdk.qq.com^$important
+@@||px.ucweb.com^$important
+@@||adtrack.xiaojukeji.com^$important
+@@||apm-rum.inf.miui.com^$important
+@@||indivi-cdn-v6.shouji.sogou.com^$important
+@@input.shouji.sogou.com^$important
+@@shouji.360.cn^$important
+@@||audid-api.taobao.com^$important
+@@||shopping.ele.me^$important
+@@||locprivate-tostc.sf-express.com^$important
+@@||zsusw.zs.gdgov.cn^$important
+@@||mapi.bestpay.com.cn^$important
+@@||lingxigames.com^$important
+@@||aligames.com^$important
+@@||nracc.ele.me^$important
+@@||moonton.cn^$important
+@@||moontonapp.com^$important
+@@||youngjoygame.com^$important
+@@||tapapis.cn^$important,denyallow=adn.tapapis.cn
+@@||log.dailygn.com^$important
+@@||api.installer.xiaomi.com^$important
+@@||tracking.miui.com^$important
+@@||logupdate.avlyun.sec.miui.com^$important
+@@||m.sm.cn^$important,denyallow=dns.m.sm.cn
+@@||cloud.nikke-kr.com^$important
+@@||update.avlyun.sec.miui.com^$important
+@@||miav-cse.avlyun.com^$important
+@@||sdkconf.avlyun.com^$important
+@@||api.miui.security.xiaomi.com^$important
