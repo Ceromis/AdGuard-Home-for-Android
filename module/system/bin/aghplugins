@@ -1,0 +1,75 @@
+#!/system/bin/sh
+# Invoked by aghctl with its control lock held. Only accept the pinned artifact.
+plugin_action() (
+  umask 077
+  base=$DATA_DIR/plugins
+  [ "$BOX_DIR" = "$base/tun" ] && [ ! -L "$base" ] || exit 1
+  mkdir -p "$base" && chmod 700 "$base" || exit 1
+  if [ "$1" = plugin-remove ]; then
+    # Never touch external proxy compatibility data, DNS rules or another plugin.
+    [ -n "$DATA_DIR" ] && [ "$DATA_DIR" != / ] && [ ! -L "$BOX_DIR" ] &&
+      [ ! -L "$DATA_DIR/proxy" ] && [ ! -L "$DATA_DIR/logs" ] || exit 1
+    run=$DATA_DIR/proxy/run
+    pid=$(cat "$run/mihomo.pid" 2>/dev/null)
+    if [ -f "$run/desired" ] || [ -f "$run/mihomo.pid" ] || [ -f "$run/agh-dns-backup.conf" ]; then
+      [ -x "$BOX_CTL" ] && "$BOX_CTL" stop >/dev/null ||
+        { echo "代理未能安全停止，已保留插件和设置"; exit 1; }
+    fi
+    if [ -f "$run/desired" ] || [ -f "$run/agh-dns-backup.conf" ]; then
+      echo "DNS 尚未恢复，已保留插件和设置"; exit 1
+    fi
+    case "$pid" in
+      ''|*[!0-9]*) ;;
+      *) if kill -0 "$pid" 2>/dev/null; then echo "代理仍在运行，请先停止"; exit 1; fi ;;
+    esac
+    rm -rf "$base/.removed" || exit 1
+    if [ -x "$BOX_CTL" ]; then
+      "$BOX_CTL" detach || exit 1
+    elif [ -d "$BOX_DIR" ]; then
+      mv "$BOX_DIR" "$base/.removed" || exit 1
+    fi
+    rm -rf "$base/.removed" "$DATA_DIR/proxy" &&
+      rm -f "$DATA_DIR/logs/proxy.log" "$DATA_DIR/logs/mihomo.log" ||
+      { echo "部分数据未删除，请重新清理"; exit 1; }
+    rmdir "$base" 2>/dev/null || :
+    [ "$(plugin_status)" = missing ] || { echo "仍有插件数据，请重试"; exit 1; }
+    exit 0
+  fi
+  [ "$1" = plugin-install ] || exit 64
+  [ "$(plugin_status)" != ready ] || exit 0
+  src=/data/user/0/com.adguardhome.android.standard/files/agh-tun.zip
+  [ -f "$src" ] && [ ! -L "$src" ] || { echo "读取失败，请在主用户下安装插件"; exit 1; }
+  stage=$(mktemp -d "$base/.stage.XXXXXX") || exit 1
+  trap 'rm -rf "$stage"' EXIT
+  mkdir "$stage/content" || exit 1
+  dd if="$src" of="$stage/plugin.zip" bs=65536 count=769 2>/dev/null || exit 1
+  expected=$(cat "$MODDIR/tun.sha256") || exit 1
+  actual=$(sha256sum "$stage/plugin.zip") || exit 1
+  [ "${#expected}" = 64 ] && [ "${actual%% *}" = "$expected" ] || {
+    echo "插件校验失败，请下载与当前主模块配套的 ZIP"; exit 1
+  }
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -oq "$stage/plugin.zip" -d "$stage/content" || exit 1
+  elif [ -x /data/adb/magisk/busybox ]; then
+    /data/adb/magisk/busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || exit 1
+  elif [ -x /data/adb/ksu/bin/busybox ]; then
+    /data/adb/ksu/bin/busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || exit 1
+  else
+    echo "缺少 unzip 解压工具"; exit 1
+  fi
+  for file in aghbox mihomo aghrun; do
+    chmod 700 "$stage/content/bin/$file" || exit 1
+  done
+  [ -s "$stage/content/proxy/config.yaml" ] && [ -f "$stage/content/agh-api-1" ] || exit 1
+  "$stage/content/bin/mihomo" -v >/dev/null || { echo "Mihomo 无法在当前设备运行"; exit 1; }
+  sh "$MODDIR/system/bin/aghtun" "$stage/content" "$DATA_DIR" ||
+    { echo "代理配置验证失败，已保留原配置"; exit 1; }
+  if [ -d "$BOX_DIR" ]; then mv "$BOX_DIR" "$stage/old" || exit 1; fi
+  # An earlier bundled installation may have left a stale start request.
+  rm -f "$DATA_DIR/proxy/run/desired" || exit 1
+  if ! mv "$stage/content" "$BOX_DIR"; then
+    [ ! -d "$stage/old" ] || mv "$stage/old" "$BOX_DIR"
+    exit 1
+  fi
+  plugin_status
+)

@@ -1,0 +1,66 @@
+#!/system/bin/sh
+# Compatibility adapter for the pinned 1.0.0 plugin. Run before boot-start or hot activation.
+umask 077
+dir=$1
+data=$2
+ctl=$dir/bin/aghbox
+[ -f "$ctl" ] || exit 0
+[ ! -L "$dir" ] && [ ! -L "$ctl" ] || exit 1
+guard=${0%/*}/aghguard
+. "$guard" || exit 1
+case "$(sha256sum "$ctl" | cut -d' ' -f1)" in
+  9592d5ddc47e11b8544cbb7e4b067ece5a8c102e192500f9a409293b9d91bd33|e1219a20ab293e1e519a5292f94222420866f05fba57bffed7fa82f0e529cd72)
+    # Only adapt the pinned plugin or its earlier numeric-address revision.
+    sed '
+      s/ -L >\/dev\/null/ -nL >\/dev\/null/
+      s/"$MIHOMO_BIN" -t -d "$PROXY_DIR"/agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR"/g
+      /^cmd_check() {/i\
+. "$MODDIR/system/bin/aghguard" || exit 1
+      s/^  detach|start|/  check|detach|start|/
+      s/^  stop_mihomo$/  stop_mihomo || return 1/
+      s/^    stop_mihomo$/    stop_mihomo || return 1/
+      s/^      cmd_stop >\/dev\/null 2>\&1$/      cmd_stop >\/dev\/null 2>\&1 || return 1/
+      s/; cmd_start ;;/ \&\& cmd_start ;;/
+      s/2>\&1; cmd_start ;;/2>\&1 \&\& cmd_start ;;/
+    ' "$ctl" > "$ctl.new" && sh -n "$ctl.new" &&
+      chmod 700 "$ctl.new" && mv -f "$ctl.new" "$ctl" || exit 1 ;;
+  *) grep -q '^\. "$MODDIR/system/bin/aghguard" || exit 1$' "$ctl" || exit 0 ;;
+esac
+simplify_profile() {
+  local config=$1 work=$2 tmp=$1.manual.$$
+  [ -f "$config" ] && [ ! -L "$config" ] || return 0
+  grep -q '^proxy_groups: &proxy_groups' "$config" || return 0
+  grep -q '^  - name: ALL·延迟最低' "$config" || return 0
+  awk '
+    /^proxy_groups: &proxy_groups/ {
+      skip=1
+      print "proxy-groups:"
+      print "  - name: 手动节点"
+      print "    type: select"
+      print "    <<: *A"
+      next
+    }
+    /^rule-anchor:/ { skip=0; anchor=1 }
+    skip { next }
+    /^rules:$/ { rules=1 }
+    /^  proxy: 订阅更新$/ { print "  proxy: DIRECT"; next }
+    { gsub(/#DNS连接&/, "#手动节点\\&") }
+    rules && /^  - / {
+      n=split($0,v,",")
+      i=(v[n]=="no-resolve" ? n-1 : n)
+      if(v[i]=="特殊地址") v[i]="DIRECT"
+      else if(v[i]=="WebRTC") v[i]="REJECT"
+      else if(v[i]=="广告拦截") v[i]="PASS"
+      else if(v[i] ~ /^(总模式|DNS连接|小红书|抖音|BiliBili|Steam|Apple|Microsoft|Telegram|Discord|Spotify|TikTok|YouTube|Netflix|Google|GoogleFCM|Facebook|OpenAI|GitHub|Twitter[(]X[)]|漏网之鱼)$/) v[i]="手动节点"
+      $0=v[1]; for(j=2;j<=n;j++) $0=$0 "," v[j]
+    }
+    { print }
+    END { if (!anchor || !rules) exit 1 }
+  ' "$config" > "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! agh_validate_profile "$dir/bin/mihomo" "$work" -f "$tmp" > "$work/manual-check.log" 2>&1; then
+    rm -f "$tmp"; return 1
+  fi
+  chmod 600 "$tmp" && mv -f "$tmp" "$config"
+}
+simplify_profile "$dir/proxy/config.yaml" "$dir/proxy" || exit 1
+simplify_profile "$data/proxy/config.yaml" "$data/proxy"

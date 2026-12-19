@@ -17,12 +17,13 @@ android {
         // 主版本唯一变体。移除 lite 后直接用 standard 包名,保留旧升级路径。
         applicationId 'com.adguardhome.android.standard'
         minSdk 24
+        resourceConfigurations += ['zh', 'zh-rCN', 'zh-rTW', 'zh-rHK', 'en']
         targetSdk 35
         // 曾有 1.3.0-beta1(versionCode 50) 以 DELETE_KEEP_DATA 方式卸载残留，
         // 系统会拒绝安装更低版本号的同包名应用，导致管理器装不上、模块刷写失败。
         // 1.2.9 从 51 起递增，保留旧安装的覆盖升级路径。
-        versionCode 62
-        versionName '1.2.9'
+        versionCode 76
+        versionName '1.2.10-beta4'
         resValue 'string', 'app_name', 'AdGuard Home'
     }
 
@@ -33,6 +34,7 @@ android {
             signingConfig signingConfigs.debug
             matchingFallbacks = ["release"]
             minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "manager.pro"
         }
     }

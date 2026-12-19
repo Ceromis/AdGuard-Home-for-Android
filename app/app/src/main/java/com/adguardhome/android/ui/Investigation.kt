@@ -16,6 +16,14 @@ private const val instruction = "你现在是这个AdGurad的root模块的开发
 private val domain = Regex("""(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")
 private val advertising = Regex("""(^|[.-])(ads?|adsdk|adservice|adserver|adtrack|adview|admob|adclick|adsystem|doubleclick|googlesyndication|pangolin|gdt|adpush|adnxs)([.-]|$)""")
 
+internal fun appDnsHits(lines: List<String>): Map<Int,Long> = lines.mapNotNull { line ->
+    val parts = line.split(' ')
+    if (parts.size != 3 || parts[0] != "hits") return@mapNotNull null
+    val uid = parts[1].toIntOrNull() ?: return@mapNotNull null
+    val count = parts[2].toLongOrNull() ?: return@mapNotNull null
+    uid to count
+}.groupBy({ it.first }, { it.second }).mapValues { it.value.sum() }
+
 internal class Investigation(private val request: String, private val capture: Boolean,
                              private val repair: Boolean, private val channel: AiChannel?) {
     private val api = ApiClient.getInstance()
@@ -35,6 +43,27 @@ internal class Investigation(private val request: String, private val capture: B
 
     private suspend fun inspect() {
         val before = service()
+        val rows = action("apps-get")?.lines().orEmpty()
+        val mode = when (rows.firstOrNull()) {
+            "active" -> "已配置"
+            "empty" -> "空"
+            "paused" -> "暂停分流"
+            "stopped" -> "服务已停止"
+            "direct" -> "仅直发 DNS，系统代发可能仍被拦截"
+            "stale" -> "实际规则缺失或顺序错误"
+            else -> "无法核实"
+        }
+        evidence.appendLine("应用白名单 $mode")
+        val hits = appDnsHits(rows)
+        // Only include identities the user already mentioned in this request.
+        val requested = Regex("[a-zA-Z0-9_.]+").findAll(request).map { it.value.trim('.') }.toSet()
+        rows.filter { ':' in it }.forEach { row ->
+            val pkg = row.substringAfter(':')
+            val uid = row.substringBefore(':').toIntOrNull()
+            if (uid != null && pkg in requested) {
+                evidence.appendLine("$pkg UID $uid 已选中，IPv4 DNS 放行累计命中 ${hits[uid] ?: "未知"}。计数不代表广告播放成功。")
+            }
+        }
         evidence.appendLine("模块状态 $before")
         val counts = counters()
         if (counts == null) evidence.appendLine("无法读取模块统计，请检查配套模块。")

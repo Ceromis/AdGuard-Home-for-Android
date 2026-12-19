@@ -42,4 +42,8 @@ Thumbs.db
 
 # Native bridge build output and generated token header (never commit)
 module/system/bin/aghbridge
+module/system/bin/aghuid
 native/_bridge_token.h
+
+# Download the official Android ARM64 core before packaging the plugin.
+/module/system/bin/mihomo

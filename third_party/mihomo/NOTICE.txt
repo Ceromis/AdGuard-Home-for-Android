@@ -1,0 +1,7 @@
+Mihomo (Clash.Meta) Android ARM64 Binary
+Source: https://github.com/MetaCubeX/mihomo (GPL-3.0)
+Version: v1.19.35
+SHA-256: e46bfa99847ccfd88e68cd5b3afc522d90b132fd7b699ea92f4527ef13f86a79
+
+Proxy routing rules & architecture referenced from:
+Surfing (https://github.com/GitMetaio/Surfing) & MetaCubeX/meta-rules-dat

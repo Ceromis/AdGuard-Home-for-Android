@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.unit.Density
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -120,13 +121,54 @@ fun JellyFloatingBottomBar(
         if (priming && current.pressure < .002f) current.copy(pressure = .002f) else current
     }
     Box(modifier.height(88.dp), contentAlignment = Alignment.Center) {
-        // Clip one enlarged backdrop to the union. No overlapping opaque end caps.
+        // Keep the shadow outline stable. Never switch the hardware clip to a
+        // moving, concave union when the lens crosses the rail.
         Box(Modifier.matchParentSize().graphicsLayer {
-            val drop = lens()
             translationX = maxPull.toPx() * pull
-            shape = GlassOutline(drop)
-            clip = true
+        }.drawWithCache {
+            val rail = Path().apply { addRoundRect(railBounds(size, density)) }
+            val aperture = Path()
+            onDrawWithContent {
+                // Keep the elevation shadow outside the translucent glass.
+                val r = lens().onBackdrop(size, density)
+                aperture.reset()
+                aperture.addRoundRect(RoundRect(r, CornerRadius(min(r.width, r.height) / 2)))
+                clipPath(rail, ClipOp.Difference) {
+                    clipPath(aperture, ClipOp.Difference) { this@onDrawWithContent.drawContent() }
+                }
+            }
+        }.graphicsLayer {
+            shape = RailOutline
             shadowElevation = 7.dp.toPx()
+        })
+        Box(Modifier.matchParentSize().graphicsLayer {
+            translationX = maxPull.toPx() * pull
+            // Isolate the mask from the page, highlights and tab labels.
+            compositingStrategy = CompositingStrategy.Offscreen
+        }.drawWithCache {
+            val rail = Path().apply { addRoundRect(railBounds(size, density)) }
+            val aperture = Path()
+            onDrawWithContent {
+                val drop = lens()
+                if (drop.pressure == 0f) {
+                    clipPath(rail) { this@onDrawWithContent.drawContent() }
+                } else {
+                    val r = drop.onBackdrop(size, density)
+                    val radius = CornerRadius(min(r.width, r.height) / 2)
+                    aperture.reset()
+                    aperture.addRoundRect(RoundRect(r, radius))
+                    drawContent()
+                    clipPath(rail, ClipOp.Difference) {
+                        clipPath(aperture, ClipOp.Difference) {
+                            drawRect(Color.Black, blendMode = BlendMode.Clear)
+                        }
+                    }
+                    // Fade the backing across the entire lens, including the
+                    // part outside the rail. Keep a little contrast for labels.
+                    drawRoundRect(Color.Black, r.topLeft, r.size, radius,
+                        alpha = .68f * drop.pressure, blendMode = BlendMode.DstOut)
+                }
+            }
         }.graphicsLayer {
             renderEffect = if (blurEnabled) shaders?.backdrop?.effect(size, density, effectiveLens(), accent) else null
         }.then(bar))
@@ -242,18 +284,14 @@ fun JellyFloatingBottomBar(
     }
 }
 
-private data class GlassOutline(val lens: GlassLens) : Shape {
-    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
-        val margin = with(density) { 12.dp.roundToPx().toFloat() }
-        val rail = Rect(Offset.Zero, size).deflate(margin)
-        val bar = RoundRect(rail, CornerRadius(rail.height / 2))
-        if (lens.pressure < .001f) return Outline.Rounded(bar)
-        val r = lens.onBackdrop(size, density.density)
-        val droplet = RoundRect(r, CornerRadius(min(r.width, r.height) / 2))
-        return Outline.Generic(Path.combine(PathOperation.Union,
-            Path().apply { addRoundRect(bar) }, Path().apply { addRoundRect(droplet) }))
-    }
+private fun railBounds(size: Size, scale: Float): RoundRect {
+    val rail = Rect(Offset.Zero, size).deflate((12 * scale).roundToInt().toFloat())
+    return RoundRect(rail, CornerRadius(rail.height / 2))
+}
 
+private object RailOutline : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density) =
+        Outline.Rounded(railBounds(size, density.density))
 }
 
 @Composable

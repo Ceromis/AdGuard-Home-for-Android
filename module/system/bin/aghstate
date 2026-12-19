@@ -12,6 +12,23 @@ DATA_DIR=${AGH_DATA_DIR:-/data/adb/agh}
 STATE_FILE=${AGH_STATE_FILE:-$DATA_DIR/adgyaml}
 STATE_VERSION=2
 
+# The manager cannot choose an executable path. Recheck on every action.
+BOX_DIR=$DATA_DIR/plugins/tun
+BOX_CTL=$BOX_DIR/bin/aghbox
+plugin_status() {
+  if [ ! -d "$BOX_DIR" ]; then
+    if [ -e "$DATA_DIR/proxy" ] || [ -e "$DATA_DIR/logs/proxy.log" ] ||
+       [ -e "$DATA_DIR/logs/mihomo.log" ] || [ -d "$DATA_DIR/plugins/.removed" ]; then
+      echo residual
+    else
+      echo missing
+    fi
+  elif [ -x "$BOX_CTL" ] && [ -x "$BOX_DIR/bin/mihomo" ] &&
+       [ -x "$BOX_DIR/bin/aghrun" ] && [ -s "$BOX_DIR/proxy/config.yaml" ] &&
+       [ -f "$BOX_DIR/agh-api-1" ]; then echo ready
+  else echo invalid; fi
+}
+
 state_get() {
   [ -f "$STATE_FILE" ] || return 1
   awk -v key="$1" '

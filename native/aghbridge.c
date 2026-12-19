@@ -25,6 +25,7 @@
 #define _GNU_SOURCE
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -32,9 +33,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,8 +46,10 @@
  * ============================================================================== */
 
 #define BRIDGE_PORT 3001        /* 监听端口（仅回环地址） */
-#define MAX_REQUEST 8192        /* 最大请求长度 */
-#define MAX_OUTPUT 65536        /* 最大输出长度（64KB） */
+#define MAX_REQUEST 65536       /* 最大请求长度（支持内置代理配置/分应用列表） */
+#define MAX_ARGUMENT 60000      /* 最大参数长度 */
+#define MAX_OUTPUT 65536        /* 最大命令输出长度（64KB） */
+#define MAX_UNIX_RESPONSE (4 * 1024 * 1024) /* Mihomo Unix Socket API 最大响应（4MB） */
 
 /* 通信协议标识 */
 static const char *protocol = "AGHCTL/1";
@@ -111,7 +116,7 @@ static void send_error(int fd, int code, const char *message) {
  *
  * 支持的操作：
  *   - 服务控制：start, stop, restart, status, rules, recover
- *   - 过滤器：filter-seed, factory-rules
+ *   - 过滤器：filter-seed
  *   - 代理兼容：proxy-enable, proxy-disable, proxy-status, proxy-sync,
  *                proxy-paths, proxy-path-add, proxy-path-delete,
  *                proxy-subscription, proxy-subscription-set,
@@ -122,11 +127,15 @@ static void send_error(int fd, int code, const char *message) {
 static int valid_action(const char *action) {
     static const char *actions[] = {
         "apps-get", "apps-profiles", "apps-add", "apps-remove",
-        "start", "stop", "restart", "status", "rules", "recover", "filter-seed", "factory-rules",
+        "start", "stop", "restart", "status", "rules", "recover", "filter-seed",
         "proxy-enable", "proxy-disable", "proxy-status", "proxy-sync",
         "proxy-paths", "proxy-path-add", "proxy-path-delete",
         "proxy-subscription", "proxy-subscription-set", "proxy-subscription-apply",
-        "proxy-subscription-delete", "supervisor-start", "diagnose", "logs-clean", "logs-export", "port-set", "port-get"
+        "proxy-subscription-delete", "supervisor-start", "diagnose", "logs-clean", "logs-export", "port-set", "port-get",
+        "plugin-status", "plugin-install", "plugin-remove", "box-start", "box-stop", "box-restart", "box-reload", "box-status",
+        "box-config-get", "box-config-set", "box-subs-get", "box-subs-set",
+        "box-apps-get", "box-apps-set", "box-rules-get", "box-rules-set",
+        "box-logs", "box-check", "box-reset-config", "box-api"
     };
     size_t i;
     for (i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
@@ -227,6 +236,21 @@ static int argument_is_safe_port(const char *argument) {
     return value >= 1;
 }
 
+static int argument_is_base64(const char *argument) {
+    unsigned char ch;
+    size_t length = 0;
+    while ((ch = (unsigned char) *argument++) != '\0') {
+        length++;
+        if (length > MAX_ARGUMENT) return 0;
+        if (ch >= 'A' && ch <= 'Z') continue;
+        if (ch >= 'a' && ch <= 'z') continue;
+        if (ch >= '0' && ch <= '9') continue;
+        if (ch == '+' || ch == '/' || ch == '=' || ch == '-' || ch == '_') continue;
+        return 0;
+    }
+    return length >= 1;
+}
+
 /*
  * valid_argument - 验证需要参数的操作其参数是否合法。
  * 返回 1 表示合法，0 表示应当拒绝。
@@ -236,6 +260,13 @@ static int valid_argument(const char *action, const char *argument) {
     if (strcmp(action, "proxy-subscription-set") == 0 ||
         strcmp(action, "proxy-subscription-apply") == 0) {
         return argument_is_safe_subscription(argument);
+    }
+    if (strcmp(action, "box-config-set") == 0 ||
+        strcmp(action, "box-subs-set") == 0 ||
+        strcmp(action, "box-apps-set") == 0 ||
+        strcmp(action, "box-rules-set") == 0 ||
+        strcmp(action, "box-api") == 0) {
+        return argument_is_base64(argument);
     }
     if (strcmp(action, "apps-add") == 0 || strcmp(action, "apps-remove") == 0) {
         size_t n = strspn(argument, "0123456789");
@@ -425,15 +456,335 @@ static void run_action(int fd, const char *action, const char *argument) {
  *   AGHCTL/1 79d87c95... start\n
  *   AGHCTL/1 79d87c95... proxy-path-add /path/to/config\n
  */
+static int base64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    if (c == '=') return -2;
+    return -1;
+}
+
+static ssize_t decode_base64_buf(const char *src, char *dst, size_t dst_cap) {
+    int vals[4];
+    int count = 0;
+    size_t out_len = 0;
+    for (; *src != '\0'; ++src) {
+        int v = base64_val((unsigned char) *src);
+        if (v == -1) return -1;
+        vals[count++] = v;
+        if (count == 4) {
+            if (vals[0] < 0 || vals[1] < 0) return -1;
+            if (out_len + 3 >= dst_cap) return -1;
+            dst[out_len++] = (char) ((vals[0] << 2) | (vals[1] >> 4));
+            if (vals[2] >= 0) {
+                dst[out_len++] = (char) (((vals[1] & 0x0F) << 4) | (vals[2] >> 2));
+                if (vals[3] >= 0) {
+                    dst[out_len++] = (char) (((vals[2] & 0x03) << 6) | vals[3]);
+                }
+            }
+            count = 0;
+        }
+    }
+    if (count == 2) {
+        if (vals[0] < 0 || vals[1] < 0 || out_len + 1 >= dst_cap) return -1;
+        dst[out_len++] = (char) ((vals[0] << 2) | (vals[1] >> 4));
+    } else if (count == 3) {
+        if (vals[0] < 0 || vals[1] < 0 || vals[2] < 0 || out_len + 2 >= dst_cap) return -1;
+        dst[out_len++] = (char) ((vals[0] << 2) | (vals[1] >> 4));
+        dst[out_len++] = (char) (((vals[1] & 0x0F) << 4) | (vals[2] >> 2));
+    } else if (count == 1) {
+        return -1;
+    }
+    dst[out_len] = '\0';
+    return (ssize_t) out_len;
+}
+
+static int headers_have_chunked(const char *headers, size_t len) {
+    const char *p = headers;
+    const char *end = headers + len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t) (end - p));
+        size_t line_len = nl ? (size_t) (nl - p) : (size_t) (end - p);
+        if (line_len >= 18 && strncasecmp(p, "transfer-encoding:", 18) == 0) {
+            size_t i;
+            for (i = 18; i + 7 <= line_len; ++i) {
+                if (strncasecmp(p + i, "chunked", 7) == 0) return 1;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+static size_t decode_chunked_inplace(char *buf, size_t len) {
+    size_t r = 0, w = 0;
+    while (r < len) {
+        size_t chunk_size = 0;
+        int has_digit = 0;
+        while (r < len && (buf[r] == '\r' || buf[r] == '\n')) r++;
+        if (r >= len) break;
+        while (r < len && buf[r] != '\r' && buf[r] != '\n' && buf[r] != ';') {
+            unsigned char c = (unsigned char) buf[r++];
+            unsigned int d;
+            if (c >= '0' && c <= '9') d = (unsigned int) (c - '0');
+            else if (c >= 'a' && c <= 'f') d = (unsigned int) (c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = (unsigned int) (c - 'A' + 10);
+            else if (c == ' ' || c == '\t') continue;
+            else return w;
+            chunk_size = (chunk_size << 4) | d;
+            has_digit = 1;
+        }
+        while (r < len && buf[r] != '\n') r++;
+        if (r < len && buf[r] == '\n') r++;
+        if (!has_digit || chunk_size == 0) break;
+        if (r + chunk_size > len) chunk_size = len - r;
+        memmove(buf + w, buf + r, chunk_size);
+        w += chunk_size;
+        r += chunk_size;
+        if (r < len && buf[r] == '\r') r++;
+        if (r < len && buf[r] == '\n') r++;
+    }
+    return w;
+}
+
+static void run_box_api(int fd, const char *argument) {
+    static char decoded[45056];
+    const char *sock_path = getenv("AGH_MIHOMO_SOCK");
+    const char *method;
+    const char *path;
+    const char *body = "";
+    char *nl1, *nl2;
+    size_t body_len = 0;
+    int is_stream = 0;
+    int sfd;
+    struct sockaddr_un addr;
+    struct timeval tv_snd = {.tv_sec = 5, .tv_usec = 0};
+    struct timeval tv_rcv = {.tv_sec = 20, .tv_usec = 0};
+    char req_hdr[3072];
+    int hdr_len;
+    char *resp = NULL;
+    size_t resp_cap = 16384;
+    size_t resp_len = 0;
+    const char *hdr_end = NULL;
+    size_t hdr_bytes = 0;
+    int http_code = 0;
+    int chunked = 0;
+    char *body_buf = NULL;
+    size_t out_len = 0;
+    char out_header[64];
+    int out_hlen;
+    ssize_t dec_len;
+    size_t i;
+
+    if (sock_path == NULL || sock_path[0] == '\0') {
+        sock_path = "/data/adb/agh/proxy/run/mihomo.sock";
+    }
+    dec_len = decode_base64_buf(argument, decoded, sizeof(decoded));
+    if (dec_len <= 0) {
+        send_error(fd, 64, "invalid box-api payload");
+        return;
+    }
+    method = decoded;
+    nl1 = strchr(decoded, '\n');
+    if (nl1 == NULL) {
+        send_error(fd, 64, "invalid box-api format");
+        return;
+    }
+    *nl1 = '\0';
+    path = nl1 + 1;
+    nl2 = strchr(path, '\n');
+    if (nl2 != NULL) {
+        *nl2 = '\0';
+        body = nl2 + 1;
+        body_len = (size_t) ((decoded + dec_len) - body);
+    }
+
+    if (strcmp(method, "GET") != 0 && strcmp(method, "PUT") != 0 &&
+        strcmp(method, "POST") != 0 && strcmp(method, "PATCH") != 0 &&
+        strcmp(method, "DELETE") != 0) {
+        send_error(fd, 64, "unsupported box-api method");
+        return;
+    }
+    if (path[0] != '/' || strlen(path) > 2048) {
+        send_error(fd, 64, "invalid box-api path");
+        return;
+    }
+    for (i = 0; path[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char) path[i];
+        if (c <= 0x20 || c == 0x7F) {
+            send_error(fd, 64, "invalid box-api path");
+            return;
+        }
+    }
+
+    if (strcmp(path, "/traffic") == 0 || strcmp(path, "/memory") == 0) {
+        is_stream = 1;
+        tv_rcv.tv_sec = 3;
+    } else if (strstr(path, "/providers/") != NULL || strstr(path, "/delay") != NULL) {
+        tv_rcv.tv_sec = 35;
+    }
+
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        send_error(fd, 70, "invalid unix socket path");
+        return;
+    }
+    sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sfd < 0) {
+        send_error(fd, 69, "mihomo-socket-unavailable");
+        return;
+    }
+    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
+    setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+    if (connect(sfd, (struct sockaddr *) &addr, sizeof(addr)) != 0) {
+        close(sfd);
+        send_error(fd, 69, "mihomo-socket-unavailable");
+        return;
+    }
+
+    if (body_len > 0) {
+        hdr_len = snprintf(req_hdr, sizeof(req_hdr),
+                           "%s %s HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                           method, path, body_len);
+    } else {
+        hdr_len = snprintf(req_hdr, sizeof(req_hdr),
+                           "%s %s HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+                           method, path);
+    }
+    if (hdr_len <= 0 || (size_t) hdr_len >= sizeof(req_hdr) ||
+        send_all(sfd, req_hdr, (size_t) hdr_len) != 0 ||
+        (body_len > 0 && send_all(sfd, body, body_len) != 0)) {
+        close(sfd);
+        send_error(fd, 70, "mihomo-socket-write-failed");
+        return;
+    }
+
+    resp = (char *) malloc(resp_cap);
+    if (resp == NULL) {
+        close(sfd);
+        send_error(fd, 70, "out of memory");
+        return;
+    }
+
+    for (;;) {
+        char chunk[4096];
+        ssize_t n = recv(sfd, chunk, sizeof(chunk), 0);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (resp_len + (size_t) n + 1 > resp_cap) {
+            size_t next_cap = resp_cap * 2;
+            char *grown;
+            while (next_cap < resp_len + (size_t) n + 1) next_cap *= 2;
+            if (next_cap > MAX_UNIX_RESPONSE + 8192) next_cap = MAX_UNIX_RESPONSE + 8192;
+            if (resp_len + (size_t) n + 1 > next_cap) break;
+            grown = (char *) realloc(resp, next_cap);
+            if (grown == NULL) break;
+            resp = grown;
+            resp_cap = next_cap;
+        }
+        memcpy(resp + resp_len, chunk, (size_t) n);
+        resp_len += (size_t) n;
+        resp[resp_len] = '\0';
+
+        if (hdr_end == NULL) {
+            char *sep = strstr(resp, "\r\n\r\n");
+            if (sep != NULL) {
+                hdr_end = sep + 4;
+                hdr_bytes = (size_t) (hdr_end - resp);
+                chunked = headers_have_chunked(resp, hdr_bytes);
+            }
+        }
+        if (is_stream && hdr_end != NULL) {
+            /* 流式接口 (/traffic, /memory) 读到第一条完整 JSON 对象即立即返回。 */
+            const char *b = resp + hdr_bytes;
+            const char *open_brace = strchr(b, '{');
+            if (open_brace != NULL && strchr(open_brace, '}') != NULL) {
+                break;
+            }
+        }
+    }
+    close(sfd);
+
+    if (hdr_end == NULL || sscanf(resp, "HTTP/%*d.%*d %d", &http_code) != 1) {
+        free(resp);
+        send_error(fd, 70, "mihomo-invalid-http-response");
+        return;
+    }
+
+    body_buf = resp + hdr_bytes;
+    out_len = resp_len - hdr_bytes;
+    if (chunked && out_len > 0) {
+        out_len = decode_chunked_inplace(body_buf, out_len);
+    }
+    if (is_stream && out_len > 0) {
+        char *start = memchr(body_buf, '{', out_len);
+        if (start != NULL) {
+            size_t rem = out_len - (size_t) (start - body_buf);
+            char *end = memchr(start, '}', rem);
+            if (end != NULL) {
+                body_buf = start;
+                out_len = (size_t) (end - start + 1);
+            }
+        }
+    }
+
+    out_hlen = snprintf(out_header, sizeof(out_header), "%s 0\n%d\n", protocol, http_code);
+    if (out_hlen > 0 && send_all(fd, out_header, (size_t) out_hlen) == 0 && out_len > 0) {
+        send_all(fd, body_buf, out_len);
+    }
+    free(resp);
+}
+
+static int action_requires_argument(const char *action) {
+    return strcmp(action, "proxy-path-add") == 0 || strcmp(action, "proxy-path-delete") == 0 ||
+           strcmp(action, "proxy-subscription-set") == 0 ||
+           strcmp(action, "proxy-subscription-apply") == 0 ||
+           strcmp(action, "apps-add") == 0 || strcmp(action, "apps-remove") == 0 ||
+           strcmp(action, "port-set") == 0 ||
+           strcmp(action, "box-config-set") == 0 || strcmp(action, "box-subs-set") == 0 ||
+           strcmp(action, "box-apps-set") == 0 || strcmp(action, "box-rules-set") == 0 ||
+           strcmp(action, "box-api") == 0;
+}
+
+static size_t next_token(const char **cursor, char *out, size_t capacity) {
+    const char *p = *cursor;
+    size_t len = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') {
+        out[0] = '\0';
+        *cursor = p;
+        return 0;
+    }
+    while (*p != '\0' && *p != ' ' && *p != '\t') {
+        if (len + 1 < capacity) out[len++] = *p;
+        else return (size_t) -1;
+        p++;
+    }
+    out[len] = '\0';
+    *cursor = p;
+    return len;
+}
+
 static void handle_client(int fd) {
     struct timeval receive_timeout = {.tv_sec = 5, .tv_usec = 0};    /* 接收超时 5 秒 */
     struct timeval send_timeout = {.tv_sec = 10, .tv_usec = 0};     /* 发送超时 10 秒 */
-    char request[MAX_REQUEST];
+    static char request[MAX_REQUEST];
+    static char argument[MAX_ARGUMENT + 1];
     char request_protocol[16];
     char request_token[65];
     char action[32];
-    char argument[6145] = {0};
-    int fields;
+    const char *cursor;
+    size_t n1, n2, n3, n4;
+    int has_arg = 0;
 
     /* 设置 socket 超时 */
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof(receive_timeout));
@@ -446,13 +797,31 @@ static void handle_client(int fd) {
         return;
     }
 
-    /* 解析请求字段：协议、令牌、操作、可选参数。严格 3 或 4 个字段，
-     * 不再用 %c 多扫一格，避免任何额外字段被静默吞掉。 */
-    fields = sscanf(request, "%15s %64s %31s %6144s", request_protocol, request_token, action, argument);
+    /* 解析请求字段：协议、令牌、操作、可选参数。严格 3 或 4 个字段，拒绝多余尾部字段。 */
+    cursor = request;
+    n1 = next_token(&cursor, request_protocol, sizeof(request_protocol));
+    n2 = next_token(&cursor, request_token, sizeof(request_token));
+    n3 = next_token(&cursor, action, sizeof(action));
+    if (n1 == 0 || n1 == (size_t) -1 || n2 == 0 || n2 == (size_t) -1 || n3 == 0 || n3 == (size_t) -1) {
+        send_error(fd, 77, "control bridge authentication failed");
+        return;
+    }
+    n4 = next_token(&cursor, argument, sizeof(argument));
+    if (n4 == (size_t) -1) {
+        send_error(fd, 64, "control action argument too large");
+        return;
+    }
+    if (n4 > 0) {
+        has_arg = 1;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        if (*cursor != '\0') {
+            send_error(fd, 64, "invalid control action argument");
+            return;
+        }
+    }
 
-    /* 验证字段数量和认证信息 */
-    if ((fields != 3 && fields != 4) ||
-        strcmp(request_protocol, protocol) != 0 || strcmp(request_token, token) != 0) {
+    /* 验证认证信息 */
+    if (strcmp(request_protocol, protocol) != 0 || strcmp(request_token, token) != 0) {
         send_error(fd, 77, "control bridge authentication failed");
         return;
     }
@@ -464,23 +833,23 @@ static void handle_client(int fd) {
     }
 
     /* 验证需要参数的操作是否提供了参数 */
-    if ((strcmp(action, "proxy-path-add") == 0 || strcmp(action, "proxy-path-delete") == 0 ||
-         strcmp(action, "proxy-subscription-set") == 0 ||
-         strcmp(action, "proxy-subscription-apply") == 0 ||
-         strcmp(action, "apps-add") == 0 || strcmp(action, "apps-remove") == 0 ||
-         strcmp(action, "port-set") == 0) != (fields == 4)) {
+    if (action_requires_argument(action) != has_arg) {
         send_error(fd, 64, "invalid control action argument");
         return;
     }
 
     /* 内容级校验：阻止 shell 元字符与跨目录路径 */
-    if (fields == 4 && !valid_argument(action, argument)) {
+    if (has_arg && !valid_argument(action, argument)) {
         send_error(fd, 64, "control bridge rejected unsafe argument");
         return;
     }
 
     /* 执行操作 */
-    run_action(fd, action, fields == 4 ? argument : NULL);
+    if (strcmp(action, "box-api") == 0) {
+        run_box_api(fd, argument);
+    } else {
+        run_action(fd, action, has_arg ? argument : NULL);
+    }
 }
 
 /* ==============================================================================
@@ -533,7 +902,7 @@ int main(void) {
     }
 
     /* 开始监听 */
-    if (listen(server, 8) != 0) {
+    if (listen(server, 32) != 0) {
         close(server);
         return 3;
     }

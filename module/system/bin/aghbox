@@ -1,0 +1,1180 @@
+#!/system/bin/sh
+# ==============================================================================
+# AdGuard Home for Android - 内置 Mihomo 代理控制引擎 (aghbox)
+# ==============================================================================
+# 参考 GitMetaio/Surfing 透明代理架构，与 AdGuard Home 深度协同：
+#   - 内置 ARM64 Mihomo 内核 + 离线规则集 (.mrs) + ASN.mmdb，原生管理器全功能控制
+#   - 支持 TPROXY (TCP+UDP)、REDIRECT (TCP)、MIXED (TCP+TUN)、TUN 四种模式
+#   - 协同模式：AdGuard Home 先过滤广告，再将上游切至 Mihomo DNS (1053) 防污染分流
+#   - 独立模式：当 AdGuard Home 停止时自动切换为 Mihomo 独立接管 DNS，不断网
+#   - 全部防火墙链使用 AGH_PROXY_* 命名空间及路由表 2025，与外部模块零冲突
+# ==============================================================================
+
+MODDIR=/data/adb/modules/adguardhome
+PLUGIN_DIR=${0%/*}/..
+DATA_DIR=${AGH_DATA_DIR:-/data/adb/agh}
+PROXY_DIR=$DATA_DIR/proxy
+RUN_DIR=$PROXY_DIR/run
+TEMPLATE_DIR=$PLUGIN_DIR/proxy
+LOG_DIR=$DATA_DIR/logs
+LOG_FILE=$LOG_DIR/proxy.log
+MIHOMO_LOG=$LOG_DIR/mihomo.log
+MIHOMO_BIN=$PLUGIN_DIR/bin/mihomo
+AGHRUN_BIN=$PLUGIN_DIR/bin/aghrun
+BOX_CONFIG=$PROXY_DIR/box.config
+CONFIG_YAML=$PROXY_DIR/config.yaml
+SUBS_TSV=$PROXY_DIR/subscriptions.tsv
+APPS_LIST=$PROXY_DIR/apps.list
+CUSTOM_RULES=$PROXY_DIR/etc/custom_rules.list
+PID_FILE=$RUN_DIR/mihomo.pid
+UNIX_SOCK=$RUN_DIR/mihomo.sock
+DESIRED_FILE=$RUN_DIR/desired
+METHOD_FILE=$RUN_DIR/effective_method
+SYNERGY_FILE=$RUN_DIR/dns_synergy
+SYNERGY_BACKUP=$RUN_DIR/agh-dns-backup.conf
+LOCK_DIR=$RUN_DIR/aghbox.lock.d
+CA_BUNDLE=$DATA_DIR/work/cacerts.pem
+AGH_CONFIG=$DATA_DIR/AdGuardHome.yaml
+AGH_STATE_LIB=$MODDIR/system/bin/aghstate
+
+SYS_IP=$(command -v ip 2>/dev/null || echo /system/bin/ip)
+IPTABLES=$(command -v iptables 2>/dev/null || echo /system/bin/iptables)
+IP6TABLES=$(command -v ip6tables 2>/dev/null || echo /system/bin/ip6tables)
+
+BOX_UID=0
+BOX_GID=3005
+MARK_ID="16777216/16777216"
+TABLE_ID="2025"
+FAKE_IP_V4="198.18.0.0/16"
+
+INTRANET_V4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4 255.255.255.255/32"
+INTRANET_V6="::/128 ::1/128 ::ffff:0:0/96 100::/64 64:ff9b::/96 2001::/32 2002::/16 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8"
+AP_IFACES="wlan+ ap+ rndis+ ncm+ eth+ p2p+ swlan+ softap+"
+
+HELPER_APK=
+APP_PROCESS=
+LOCK_OWNER=
+
+[ -r "$AGH_STATE_LIB" ] && . "$AGH_STATE_LIB" 2>/dev/null || :
+
+portable_date() {
+  if [ -x /system/bin/toybox ]; then
+    /system/bin/toybox date "$@"
+  else
+    date "$@"
+  fi
+}
+
+portable_sleep() {
+  if [ -x /system/bin/toybox ]; then
+    /system/bin/toybox sleep "$@"
+  else
+    sleep "$@"
+  fi
+}
+
+log() {
+  mkdir -p "$LOG_DIR" 2>/dev/null
+  echo "$(portable_date '+%Y-%m-%d %H:%M:%S') [proxy] $*" >> "$LOG_FILE"
+}
+
+acquire_box_lock() {
+  local timeout=${1:-20} waited=0 owner
+  mkdir -p "$RUN_DIR" 2>/dev/null || return 1
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    owner=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    if [ -n "$owner" ] && [ ! -d "/proc/$owner" ]; then
+      rm -rf "$LOCK_DIR" 2>/dev/null
+      continue
+    fi
+    if [ -z "$owner" ] && [ "$waited" -ge 2 ]; then
+      rm -rf "$LOCK_DIR" 2>/dev/null
+      continue
+    fi
+    if [ "$waited" -ge "$timeout" ]; then
+      log "lock busy for action: $2"
+      return 75
+    fi
+    portable_sleep 0.5
+    waited=$((waited + 1))
+  done
+  echo "$$" > "$LOCK_DIR/pid" 2>/dev/null
+  LOCK_OWNER=$$
+  trap 'release_box_lock' EXIT HUP INT TERM
+  return 0
+}
+
+release_box_lock() {
+  if [ "$LOCK_OWNER" = "$$" ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null
+    LOCK_OWNER=
+  fi
+}
+
+helper_env() {
+  local bundled=$MODDIR/system/etc/agh-dns-helper.apk pkg path
+  if [ -n "$HELPER_APK" ] && [ -f "$HELPER_APK" ] && [ -n "$APP_PROCESS" ]; then
+    return 0
+  fi
+  if [ -f "$bundled" ]; then
+    HELPER_APK=$bundled
+  else
+    for pkg in com.adguardhome.android.standard com.adguardhome.android; do
+      path=$(pm path --user 0 "$pkg" 2>/dev/null | sed -n 's/^package://p' | sed -n '1p')
+      [ -n "$path" ] || path=$(pm path "$pkg" 2>/dev/null | sed -n 's/^package://p' | sed -n '1p')
+      if [ -n "$path" ] && [ -f "$path" ]; then
+        HELPER_APK=$path
+        break
+      fi
+    done
+  fi
+  [ -n "$HELPER_APK" ] && [ -f "$HELPER_APK" ] || return 1
+  if [ -x /system/bin/app_process64 ]; then
+    APP_PROCESS=/system/bin/app_process64
+  elif [ -x /system/bin/app_process ]; then
+    APP_PROCESS=/system/bin/app_process
+  else
+    return 1
+  fi
+}
+
+helper_call() {
+  helper_env || return 1
+  CLASSPATH="$HELPER_APK" "$APP_PROCESS" /system/bin com.adguardhome.android.BuiltInProxyHelper "$@"
+}
+
+# 安全读取 box.config 键值，不执行 eval/source，避免配置污染。
+cfg_val() {
+  local key=$1 default=$2 val
+  if [ -r "$BOX_CONFIG" ]; then
+    val=$(awk -F= -v k="$key" '
+      $1 == k {
+        v = substr($0, length(k) + 2)
+        gsub(/^[[:space:]]*"?|"?[[:space:]]*$/, "", v)
+        print v
+        exit
+      }
+    ' "$BOX_CONFIG" 2>/dev/null)
+  fi
+  if [ -n "$val" ]; then
+    printf '%s\n' "$val"
+  else
+    printf '%s\n' "$default"
+  fi
+}
+
+load_box_config() {
+  proxy_method=$(cfg_val proxy_method TPROXY)
+  proxy_mode=$(cfg_val proxy_mode blacklist)
+  ipv6=$(cfg_val ipv6 enable)
+  enable_ap_proxy=$(cfg_val enable_ap_proxy true)
+  ap_bypass_dns=$(cfg_val ap_bypass_dns 223.5.5.5)
+  auto_start=$(cfg_val auto_start false)
+  mixed_port=$(cfg_val mixed_port 0)
+  redir_port=$(cfg_val redir_port 7891)
+  tproxy_port=$(cfg_val tproxy_port 1536)
+  dns_port=$(cfg_val dns_port 1053)
+  tun_device=$(cfg_val tun_device agh_meta)
+  allow_lan=$(cfg_val allow_lan false)
+  user_agent=$(cfg_val user_agent "ClashMetaForAndroid/2.11.2.Meta")
+}
+
+ensure_proxy_dir() {
+  mkdir -p "$PROXY_DIR" "$PROXY_DIR/rules" "$PROXY_DIR/etc" "$PROXY_DIR/proxies" \
+    "$RUN_DIR" "$LOG_DIR" 2>/dev/null || return 1
+  chmod 755 "$PROXY_DIR" "$PROXY_DIR/rules" "$PROXY_DIR/etc" "$PROXY_DIR/proxies" 2>/dev/null
+  chmod 700 "$RUN_DIR" 2>/dev/null
+  chmod 755 "$MIHOMO_BIN" "$AGHRUN_BIN" 2>/dev/null
+
+  if [ ! -s "$BOX_CONFIG" ] && [ -s "$TEMPLATE_DIR/box.config" ]; then
+    cp -f "$TEMPLATE_DIR/box.config" "$BOX_CONFIG"
+    chmod 600 "$BOX_CONFIG" 2>/dev/null
+  fi
+  if [ ! -s "$CONFIG_YAML" ] && [ -s "$TEMPLATE_DIR/config.yaml" ]; then
+    cp -f "$TEMPLATE_DIR/config.yaml" "$CONFIG_YAML"
+    chmod 600 "$CONFIG_YAML" 2>/dev/null
+  fi
+  if [ ! -f "$CUSTOM_RULES" ]; then
+    if [ -f "$TEMPLATE_DIR/etc/custom_rules.list" ]; then
+      cp -f "$TEMPLATE_DIR/etc/custom_rules.list" "$CUSTOM_RULES"
+    else
+      : > "$CUSTOM_RULES"
+    fi
+  fi
+  if [ ! -s "$PROXY_DIR/ASN.mmdb" ] && [ -s "$TEMPLATE_DIR/ASN.mmdb" ]; then
+    cp -f "$TEMPLATE_DIR/ASN.mmdb" "$PROXY_DIR/ASN.mmdb"
+  fi
+  if [ -d "$TEMPLATE_DIR/rules" ]; then
+    local f base
+    for f in "$TEMPLATE_DIR"/rules/*; do
+      [ -f "$f" ] || continue
+      base=${f##*/}
+      [ -s "$PROXY_DIR/rules/$base" ] || cp -f "$f" "$PROXY_DIR/rules/$base"
+    done
+  fi
+  # Mihomo 以 0:3005 运行，确保工作目录可写
+  chown -R "${BOX_UID}:${BOX_GID}" "$PROXY_DIR" 2>/dev/null || :
+  return 0
+}
+
+is_agh_running() {
+  local pid
+  pid=$(state_get pid 2>/dev/null)
+  case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" != "AdGuardHome" ]; then
+    tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "AdGuardHome" || return 1
+  fi
+  ss -ln 2>/dev/null | grep -qE '(^|[[:space:]])127\.0\.0\.1:5353([[:space:]]|$)'
+}
+
+mihomo_pid() {
+  local pid
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  if tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "mihomo"; then
+    echo "$pid"
+    return 0
+  fi
+  return 1
+}
+
+is_mihomo_running() {
+  mihomo_pid >/dev/null 2>&1
+}
+
+port_listening() {
+  local port=$1
+  ss -ln 2>/dev/null | grep -qE "[:.]${port}([[:space:]]|$)"
+}
+
+start_mihomo() {
+  load_box_config
+  if [ ! -x "$MIHOMO_BIN" ]; then
+    log "mihomo binary missing: $MIHOMO_BIN"
+    echo "failed: 内置 Mihomo 内核缺失"
+    return 1
+  fi
+  if [ ! -x "$AGHRUN_BIN" ]; then
+    log "aghrun helper missing: $AGHRUN_BIN"
+    echo "failed: 代理启动辅助器缺失"
+    return 1
+  fi
+  if is_mihomo_running; then
+    return 0
+  fi
+
+  # 若内核不支持 TPROXY，启动核心前先切至 REDIRECT 端口，确保零多余端口且降级可用。
+  if [ "$proxy_method" = "TPROXY" ] && ! check_tproxy_support "$IPTABLES"; then
+    helper_call enable-redir-fallback "$CONFIG_YAML" "$redir_port" >> "$LOG_FILE" 2>&1 || :
+  fi
+
+  # Add the manual selector to existing built-in profiles only.
+  if grep -q '^A: &A' "$CONFIG_YAML" && ! grep -q 'name: 手动节点' "$CONFIG_YAML" &&
+     grep -q '^  - name: 总模式$' "$CONFIG_YAML" && grep -q '^  - name: ALL·延迟最低$' "$CONFIG_YAML"; then
+    local tmp="$CONFIG_YAML.manual.$$"
+    if awk '
+      /^  - name:/ { main=($0=="  - name: 总模式") }
+      /^  - name: ALL·延迟最低$/ {print "  - name: 手动节点"; print "    type: select"; print "    <<: *A"}
+      {print}
+      main && /^      - ALL·延迟最低$/ {print "      - 手动节点"; added=1}
+      END {if (!added) exit 1}
+    ' "$CONFIG_YAML" > "$tmp" && chmod 600 "$tmp" &&
+      "$MIHOMO_BIN" -t -d "$PROXY_DIR" -f "$tmp" > "$RUN_DIR/manual-check.log" 2>&1; then
+      mv -f "$tmp" "$CONFIG_YAML"
+    else
+      rm -f "$tmp"
+      log "manual selector migration skipped"
+    fi
+  fi
+
+  # 启动前先校验配置，语法有误时直接返回，不破坏现有防火墙与 DNS
+  if ! "$MIHOMO_BIN" -t -d "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+    local reason
+    reason=$(tail -n 5 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ' | cut -c1-220)
+    log "mihomo config check failed: $reason"
+    echo "failed: 代理配置校验失败（$reason）"
+    return 1
+  fi
+
+  rm -f "$UNIX_SOCK" 2>/dev/null || :
+  if [ -s "$CA_BUNDLE" ]; then
+    SSL_CERT_FILE="$CA_BUNDLE" "$AGHRUN_BIN" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR" 8>&- 9>&- >> "$MIHOMO_LOG" 2>&1 &
+  else
+    "$AGHRUN_BIN" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR" 8>&- 9>&- >> "$MIHOMO_LOG" 2>&1 &
+  fi
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+
+  local waited=0
+  while [ "$waited" -lt 50 ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    if [ -S "$UNIX_SOCK" ] && "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" GET /version >/dev/null 2>&1; then
+      chmod 600 "$UNIX_SOCK" 2>/dev/null || :
+      log "mihomo started (pid=$pid unix=$UNIX_SOCK)"
+      return 0
+    fi
+    portable_sleep 0.2
+    waited=$((waited + 1))
+  done
+
+  if is_mihomo_running; then
+    log "mihomo process alive (pid=$pid) but unix socket slow to respond"
+    return 0
+  fi
+
+  rm -f "$PID_FILE"
+  local err
+  err=$(tail -n 10 "$MIHOMO_LOG" 2>/dev/null | grep -aiE "error|fatal|panic|bind|address already in use" | tail -n 1 | cut -c1-200)
+  log "mihomo failed to start: $err"
+  echo "failed: Mihomo 启动失败${err:+（$err）}"
+  return 1
+}
+
+stop_mihomo() {
+  local pid waited=0
+  pid=$(mihomo_pid 2>/dev/null)
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || :
+    while [ "$waited" -lt 25 ]; do
+      kill -0 "$pid" 2>/dev/null || break
+      portable_sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || :
+      portable_sleep 0.2
+    fi
+  fi
+  rm -f "$PID_FILE" "$UNIX_SOCK"
+  log "mihomo stopped"
+}
+
+table_available() {
+  local tool=$1 table=$2
+  [ -n "$tool" ] && "$tool" -w 5 -t "$table" -L >/dev/null 2>&1
+}
+
+check_tproxy_support() {
+  local tool=$1
+  table_available "$tool" mangle || return 1
+  if "$tool" -w 5 -t mangle -A PREROUTING -p tcp -j TPROXY --on-port 1234 --tproxy-mark 1 2>/dev/null; then
+    "$tool" -w 5 -t mangle -D PREROUTING -p tcp -j TPROXY --on-port 1234 --tproxy-mark 1 2>/dev/null
+    return 0
+  fi
+  return 1
+}
+
+resolve_app_uids() {
+  [ -s "$APPS_LIST" ] || return 0
+  [ -r /data/system/packages.list ] || return 0
+  awk -F':' '
+    NR==FNR {
+      # packages.list: package uid ...
+      split($0, a, /[[:space:]]+/)
+      if (a[1] != "" && a[2] ~ /^[0-9]+$/) pkg_uid[a[1]] = a[2]
+      next
+    }
+    $1 ~ /^[0-9]+$/ && $2 != "" {
+      if ($2 in pkg_uid) {
+        uid = ($1 * 100000) + pkg_uid[$2]
+        if (!seen[uid]++) print uid
+      }
+    }
+  ' /data/system/packages.list "$APPS_LIST" 2>/dev/null
+}
+
+optimize_kernel() {
+  echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet 2>/dev/null || :
+  echo 1 > /proc/sys/net/ipv4/conf/default/route_localnet 2>/dev/null || :
+  [ -w /proc/sys/net/netfilter/nf_conntrack_udp_timeout ] && echo 30 > /proc/sys/net/netfilter/nf_conntrack_udp_timeout 2>/dev/null || :
+  [ -w /proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream ] && echo 15 > /proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream 2>/dev/null || :
+}
+
+sync_local_ips() {
+  local ip
+  if table_available "$IPTABLES" mangle && "$IPTABLES" -w 5 -t mangle -S AGH_PROXY_LOCAL4 >/dev/null 2>&1; then
+    "$IPTABLES" -w 5 -t mangle -F AGH_PROXY_LOCAL4 2>/dev/null
+    for ip in $("$SYS_IP" -4 addr show 2>/dev/null | awk '/inet / {print $2}' | grep -vE '^127\.'); do
+      "$IPTABLES" -w 5 -t mangle -A AGH_PROXY_LOCAL4 -d "$ip" -j RETURN 2>/dev/null || :
+    done
+  fi
+  if table_available "$IPTABLES" nat && "$IPTABLES" -w 5 -t nat -S AGH_PROXY_LOCAL4 >/dev/null 2>&1; then
+    "$IPTABLES" -w 5 -t nat -F AGH_PROXY_LOCAL4 2>/dev/null
+    for ip in $("$SYS_IP" -4 addr show 2>/dev/null | awk '/inet / {print $2}' | grep -vE '^127\.'); do
+      "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOCAL4 -d "$ip" -j RETURN 2>/dev/null || :
+    done
+  fi
+  if table_available "$IP6TABLES" mangle && "$IP6TABLES" -w 5 -t mangle -S AGH_PROXY_LOCAL6 >/dev/null 2>&1; then
+    "$IP6TABLES" -w 5 -t mangle -F AGH_PROXY_LOCAL6 2>/dev/null
+    for ip in $("$SYS_IP" -6 addr show 2>/dev/null | awk '/inet6 / {print $2}' | grep -vE '^(fe80|::1)'); do
+      "$IP6TABLES" -w 5 -t mangle -A AGH_PROXY_LOCAL6 -d "$ip" -p udp ! --dport 53 -j RETURN 2>/dev/null || :
+      "$IP6TABLES" -w 5 -t mangle -A AGH_PROXY_LOCAL6 -d "$ip" ! -p udp -j RETURN 2>/dev/null || :
+    done
+  fi
+}
+
+remove_standalone_dns_rules() {
+  local tool table
+  for tool in "$IPTABLES" "$IP6TABLES"; do
+    for table in nat mangle; do
+      table_available "$tool" "$table" || continue
+      while "$tool" -w 5 -t "$table" -D PREROUTING -j AGH_PROXY_DNS_EXT 2>/dev/null; do :; done
+      while "$tool" -w 5 -t "$table" -D OUTPUT -j AGH_PROXY_DNS_LOC 2>/dev/null; do :; done
+      "$tool" -w 5 -t "$table" -F AGH_PROXY_DNS_EXT 2>/dev/null || :
+      "$tool" -w 5 -t "$table" -X AGH_PROXY_DNS_EXT 2>/dev/null || :
+      "$tool" -w 5 -t "$table" -F AGH_PROXY_DNS_LOC 2>/dev/null || :
+      "$tool" -w 5 -t "$table" -X AGH_PROXY_DNS_LOC 2>/dev/null || :
+    done
+  done
+}
+
+install_standalone_dns_rules() {
+  local ap
+  remove_standalone_dns_rules
+  if table_available "$IPTABLES" nat; then
+    "$IPTABLES" -w 5 -t nat -N AGH_PROXY_DNS_EXT 2>/dev/null || :
+    "$IPTABLES" -w 5 -t nat -F AGH_PROXY_DNS_EXT
+    if [ "$enable_ap_proxy" != "true" ]; then
+      for ap in $AP_IFACES; do
+        "$IPTABLES" -w 5 -t nat -A AGH_PROXY_DNS_EXT -i "$ap" -j RETURN
+      done
+    fi
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_DNS_EXT -p udp --dport 53 -j REDIRECT --to-ports "$dns_port"
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_DNS_EXT -p tcp --dport 53 -j REDIRECT --to-ports "$dns_port"
+    "$IPTABLES" -w 5 -t nat -I PREROUTING -j AGH_PROXY_DNS_EXT
+
+    "$IPTABLES" -w 5 -t nat -N AGH_PROXY_DNS_LOC 2>/dev/null || :
+    "$IPTABLES" -w 5 -t nat -F AGH_PROXY_DNS_LOC
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_DNS_LOC -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_DNS_LOC -p udp --dport 53 -j REDIRECT --to-ports "$dns_port"
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_DNS_LOC -p tcp --dport 53 -j REDIRECT --to-ports "$dns_port"
+    "$IPTABLES" -w 5 -t nat -I OUTPUT -j AGH_PROXY_DNS_LOC
+  fi
+  if [ "$ipv6" = "enable" ] && [ "$(cat "$METHOD_FILE" 2>/dev/null)" = "TPROXY" ] && table_available "$IP6TABLES" mangle; then
+    "$IP6TABLES" -w 5 -t mangle -N AGH_PROXY_DNS_EXT 2>/dev/null || :
+    "$IP6TABLES" -w 5 -t mangle -F AGH_PROXY_DNS_EXT
+    if [ "$enable_ap_proxy" != "true" ]; then
+      for ap in $AP_IFACES; do
+        "$IP6TABLES" -w 5 -t mangle -A AGH_PROXY_DNS_EXT -i "$ap" -j RETURN
+      done
+    fi
+    "$IP6TABLES" -w 5 -t mangle -A AGH_PROXY_DNS_EXT -p udp --dport 53 -j TPROXY --on-port "$tproxy_port" --tproxy-mark "$MARK_ID"
+    "$IP6TABLES" -w 5 -t mangle -I PREROUTING -j AGH_PROXY_DNS_EXT
+
+    "$IP6TABLES" -w 5 -t mangle -N AGH_PROXY_DNS_LOC 2>/dev/null || :
+    "$IP6TABLES" -w 5 -t mangle -F AGH_PROXY_DNS_LOC
+    "$IP6TABLES" -w 5 -t mangle -A AGH_PROXY_DNS_LOC -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN
+    "$IP6TABLES" -w 5 -t mangle -A AGH_PROXY_DNS_LOC -p udp --dport 53 -j MARK --set-xmark "$MARK_ID"
+    "$IP6TABLES" -w 5 -t mangle -I OUTPUT -j AGH_PROXY_DNS_LOC
+  fi
+  log "standalone proxy DNS rules installed (port $dns_port)"
+}
+
+ensure_agh_dns_exempt_mihomo() {
+  # 保障 Mihomo (0:3005) 发出的直连 DNS 不被 AGH_DNS/AGH_DNS6 劫持回环
+  if table_available "$IPTABLES" nat && "$IPTABLES" -w 5 -t nat -S AGH_DNS >/dev/null 2>&1; then
+    "$IPTABLES" -w 5 -t nat -C AGH_DNS -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || \
+      "$IPTABLES" -w 5 -t nat -I AGH_DNS 1 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || :
+  fi
+  if table_available "$IP6TABLES" nat && "$IP6TABLES" -w 5 -t nat -S AGH_DNS6 >/dev/null 2>&1; then
+    "$IP6TABLES" -w 5 -t nat -C AGH_DNS6 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || \
+      "$IP6TABLES" -w 5 -t nat -I AGH_DNS6 1 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || :
+  fi
+  if table_available "$IP6TABLES" filter && "$IP6TABLES" -w 5 -t filter -S AGH_DNS6_BLOCK >/dev/null 2>&1; then
+    "$IP6TABLES" -w 5 -t filter -C AGH_DNS6_BLOCK -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || \
+      "$IP6TABLES" -w 5 -t filter -I AGH_DNS6_BLOCK 1 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || :
+  fi
+}
+
+apply_dns_mode() {
+  load_box_config
+  if is_agh_running; then
+    ensure_agh_dns_exempt_mihomo
+    remove_standalone_dns_rules
+    if helper_call agh-synergy-enable "$AGH_CONFIG" "$SYNERGY_BACKUP" "$dns_port" >> "$LOG_FILE" 2>&1; then
+      echo "active" > "$SYNERGY_FILE"
+      log "AGH + Mihomo DNS synergy active (AGH -> 127.0.0.1:$dns_port)"
+      return 0
+    fi
+    log "AGH DNS synergy API call failed; falling back to standalone proxy DNS"
+  fi
+  install_standalone_dns_rules
+  echo "standalone" > "$SYNERGY_FILE"
+}
+
+remove_dns_synergy() {
+  remove_standalone_dns_rules
+  if [ -f "$SYNERGY_BACKUP" ]; then
+    if helper_call agh-synergy-disable "$AGH_CONFIG" "$SYNERGY_BACKUP" >> "$LOG_FILE" 2>&1; then
+      log "AGH original upstream DNS restored"
+    else
+      log "warning: failed to restore AGH upstream DNS from backup"
+    fi
+  fi
+  echo "inactive" > "$SYNERGY_FILE"
+}
+
+tun_forward_disable() {
+  "$SYS_IP" rule del pref 5000 2>/dev/null || :
+  "$SYS_IP" rule del pref 5010 2>/dev/null || :
+  "$SYS_IP" rule del pref 5020 2>/dev/null || :
+  "$SYS_IP" rule del pref 5030 2>/dev/null || :
+  "$SYS_IP" rule del pref 5040 2>/dev/null || :
+  "$SYS_IP" rule del pref 5050 2>/dev/null || :
+  "$SYS_IP" rule del pref 6000 2>/dev/null || :
+  "$SYS_IP" rule del pref 7000 2>/dev/null || :
+  "$SYS_IP" rule del pref 8000 2>/dev/null || :
+  "$SYS_IP" rule del pref 8990 2>/dev/null || :
+  "$SYS_IP" -6 rule del pref 8990 2>/dev/null || :
+  while "$IPTABLES" -w 5 -D FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null; do :; done
+  while "$IPTABLES" -w 5 -D FORWARD -i "$tun_device" -j ACCEPT 2>/dev/null; do :; done
+  while "$IP6TABLES" -w 5 -D FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null; do :; done
+  while "$IP6TABLES" -w 5 -D FORWARD -i "$tun_device" -j ACCEPT 2>/dev/null; do :; done
+}
+
+tun_forward_enable() {
+  local waited=0
+  tun_forward_disable
+  if [ "$enable_ap_proxy" != "true" ]; then
+    "$SYS_IP" rule add not iif lo goto 9010 pref 8990 2>/dev/null || :
+    "$SYS_IP" -6 rule add not iif lo goto 9010 pref 8990 2>/dev/null || :
+    return 0
+  fi
+  while [ "$waited" -lt 10 ]; do
+    "$SYS_IP" link show "$tun_device" >/dev/null 2>&1 && break
+    portable_sleep 0.5
+    waited=$((waited + 1))
+  done
+  "$SYS_IP" link show "$tun_device" >/dev/null 2>&1 || { log "tun device $tun_device did not appear"; return 1; }
+  echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || :
+  echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || :
+  echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || :
+  "$SYS_IP" rule add iif lo goto 6000 pref 5000 2>/dev/null || :
+  "$SYS_IP" rule add iif "$tun_device" lookup main suppress_prefixlength 0 pref 5010 2>/dev/null || :
+  "$SYS_IP" rule add iif "$tun_device" goto 6000 pref 5020 2>/dev/null || :
+  "$SYS_IP" rule add from 10.0.0.0/8 lookup "$TABLE_ID" pref 5030 2>/dev/null || :
+  "$SYS_IP" rule add from 172.16.0.0/12 lookup "$TABLE_ID" pref 5040 2>/dev/null || :
+  "$SYS_IP" rule add from 192.168.0.0/16 lookup "$TABLE_ID" pref 5050 2>/dev/null || :
+  "$SYS_IP" rule add nop pref 6000 2>/dev/null || :
+  "$SYS_IP" rule add lookup main pref 7000 2>/dev/null || :
+  "$SYS_IP" rule add from all iif "$tun_device" lookup main suppress_prefixlength 0 pref 8000 2>/dev/null || :
+  "$IPTABLES" -w 5 -I FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null || :
+  "$IPTABLES" -w 5 -I FORWARD -i "$tun_device" -j ACCEPT 2>/dev/null || :
+  "$IP6TABLES" -w 5 -I FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null || :
+  "$IP6TABLES" -w 5 -I FORWARD -i "$tun_device" -j ACCEPT 2>/dev/null || :
+  log "TUN forward enabled for $tun_device"
+}
+
+destroy_proxy_rules() {
+  local tool table chain
+  remove_standalone_dns_rules
+
+  while "$SYS_IP" rule del fwmark "$MARK_ID" table "$TABLE_ID" pref "$TABLE_ID" 2>/dev/null; do :; done
+  while "$SYS_IP" route del local default dev lo table "$TABLE_ID" 2>/dev/null; do :; done
+  while "$SYS_IP" -6 rule del fwmark "$MARK_ID" table "$TABLE_ID" pref "$TABLE_ID" 2>/dev/null; do :; done
+  while "$SYS_IP" -6 route del local default dev lo table "$TABLE_ID" 2>/dev/null; do :; done
+
+  for tool in "$IPTABLES" "$IP6TABLES"; do
+    if table_available "$tool" filter; then
+      while "$tool" -w 5 -t filter -D INPUT -j AGH_PROXY_INPUT 2>/dev/null; do :; done
+      "$tool" -w 5 -t filter -F AGH_PROXY_INPUT 2>/dev/null || :
+      "$tool" -w 5 -t filter -X AGH_PROXY_INPUT 2>/dev/null || :
+    fi
+    for table in mangle nat; do
+      table_available "$tool" "$table" || continue
+      while "$tool" -w 5 -t "$table" -D PREROUTING -j AGH_PROXY_EXT 2>/dev/null; do :; done
+      while "$tool" -w 5 -t "$table" -D OUTPUT -j AGH_PROXY_LOC 2>/dev/null; do :; done
+      while "$tool" -w 5 -t "$table" -D PREROUTING -p tcp -m socket -j AGH_PROXY_DIVERT 2>/dev/null; do :; done
+      for chain in AGH_PROXY_EXT AGH_PROXY_LOC AGH_PROXY_BYPASS AGH_PROXY_DIVERT AGH_PROXY_LOCAL4 AGH_PROXY_LOCAL6; do
+        "$tool" -w 5 -t "$table" -F "$chain" 2>/dev/null || :
+        "$tool" -w 5 -t "$table" -X "$chain" 2>/dev/null || :
+      done
+    done
+  done
+
+  if table_available "$IPTABLES" nat; then
+    while "$IPTABLES" -w 5 -t nat -D OUTPUT -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null; do :; done
+    while "$IPTABLES" -w 5 -t nat -D PREROUTING -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null; do :; done
+  fi
+
+  tun_forward_disable
+  [ -w /proc/sys/net/netfilter/nf_conntrack_flush ] && echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush 2>/dev/null || :
+  rm -f "$METHOD_FILE"
+}
+
+start_tproxy_family() {
+  local family=$1 tool ipcmd subnets local_chain localhost icmp_p uids uid subnet ap
+  if [ "$family" = "6" ]; then
+    tool=$IP6TABLES
+    ipcmd="$SYS_IP -6"
+    subnets=$INTRANET_V6
+    local_chain=AGH_PROXY_LOCAL6
+    localhost="::1"
+    icmp_p="ipv6-icmp"
+  else
+    tool=$IPTABLES
+    ipcmd="$SYS_IP"
+    subnets=$INTRANET_V4
+    local_chain=AGH_PROXY_LOCAL4
+    localhost="127.0.0.1"
+    icmp_p="icmp"
+  fi
+  table_available "$tool" mangle || return 1
+
+  $ipcmd rule add fwmark "$MARK_ID" table "$TABLE_ID" pref "$TABLE_ID" || return 1
+  $ipcmd route add local default dev lo table "$TABLE_ID" || return 1
+
+  "$tool" -w 5 -t mangle -N "$local_chain" 2>/dev/null || :
+  "$tool" -w 5 -t mangle -F "$local_chain"
+
+  "$tool" -w 5 -t mangle -N AGH_PROXY_EXT 2>/dev/null || :
+  "$tool" -w 5 -t mangle -F AGH_PROXY_EXT
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p udp --dport 53 -j RETURN
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p tcp --dport 53 -j RETURN
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p tcp -m socket --transparent -j MARK --set-xmark "$MARK_ID"
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p udp -m socket --transparent -j MARK --set-xmark "$MARK_ID"
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -m socket -j RETURN
+  if [ "$family" = "6" ]; then
+    "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -s fe80::/10 -j RETURN
+    for subnet in $subnets; do
+      "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -d "$subnet" -p udp ! --dport 53 -j RETURN
+      "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -d "$subnet" ! -p udp -j RETURN
+    done
+  else
+    for subnet in $subnets; do
+      "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -d "$subnet" -j RETURN
+    done
+  fi
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -j "$local_chain"
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p tcp -i lo -j TPROXY --on-port "$tproxy_port" --tproxy-mark "$MARK_ID" || return 1
+  "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p udp -i lo -j TPROXY --on-port "$tproxy_port" --tproxy-mark "$MARK_ID" || return 1
+  if [ "$enable_ap_proxy" = "true" ]; then
+    for ap in $AP_IFACES; do
+      "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p tcp -i "$ap" -j TPROXY --on-port "$tproxy_port" --tproxy-mark "$MARK_ID"
+      "$tool" -w 5 -t mangle -A AGH_PROXY_EXT -p udp -i "$ap" -j TPROXY --on-port "$tproxy_port" --tproxy-mark "$MARK_ID"
+    done
+  fi
+  "$tool" -w 5 -t mangle -I PREROUTING -j AGH_PROXY_EXT || return 1
+
+  "$tool" -w 5 -t mangle -N AGH_PROXY_LOC 2>/dev/null || :
+  "$tool" -w 5 -t mangle -F AGH_PROXY_LOC
+  "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN
+  "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -j CONNMARK --restore-mark --nfmask 0x1000000 --ctmask 0x1000000 2>/dev/null || :
+  "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -m mark --mark "$MARK_ID" -j ACCEPT
+  "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -p udp --dport 53 -j RETURN
+  "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -p tcp --dport 53 -j RETURN
+  if [ "$family" = "6" ]; then
+    "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -s fe80::/10 -j RETURN
+    for subnet in $subnets; do
+      "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -d "$subnet" -p udp ! --dport 53 -j RETURN
+      "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -d "$subnet" ! -p udp -j RETURN
+    done
+  else
+    for subnet in $subnets; do
+      "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -d "$subnet" -j RETURN
+    done
+  fi
+  "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -j "$local_chain"
+
+  uids=$(resolve_app_uids)
+  if [ "$proxy_mode" = "whitelist" ]; then
+    for uid in $uids; do
+      "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -p tcp -m owner --uid-owner "$uid" -j MARK --set-xmark "$MARK_ID"
+      "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -p udp -m owner --uid-owner "$uid" -j MARK --set-xmark "$MARK_ID"
+    done
+  else
+    if [ "$proxy_mode" = "blacklist" ] && [ -n "$uids" ]; then
+      "$tool" -w 5 -t mangle -N AGH_PROXY_BYPASS 2>/dev/null || :
+      "$tool" -w 5 -t mangle -F AGH_PROXY_BYPASS
+      for uid in $uids; do
+        "$tool" -w 5 -t mangle -A AGH_PROXY_BYPASS -m owner --uid-owner "$uid" -j ACCEPT
+      done
+      "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -j AGH_PROXY_BYPASS
+    fi
+    "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -p tcp -j MARK --set-xmark "$MARK_ID"
+    "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -p udp -j MARK --set-xmark "$MARK_ID"
+  fi
+  "$tool" -w 5 -t mangle -A AGH_PROXY_LOC -j CONNMARK --save-mark --nfmask 0x1000000 --ctmask 0x1000000 2>/dev/null || :
+  "$tool" -w 5 -t mangle -I OUTPUT -j AGH_PROXY_LOC || return 1
+
+  "$tool" -w 5 -t mangle -N AGH_PROXY_DIVERT 2>/dev/null || :
+  "$tool" -w 5 -t mangle -F AGH_PROXY_DIVERT
+  "$tool" -w 5 -t mangle -A AGH_PROXY_DIVERT -j MARK --set-xmark "$MARK_ID"
+  "$tool" -w 5 -t mangle -A AGH_PROXY_DIVERT -j ACCEPT
+  "$tool" -w 5 -t mangle -I PREROUTING -p tcp -m socket -j AGH_PROXY_DIVERT || :
+
+  if table_available "$tool" filter; then
+    "$tool" -w 5 -t filter -N AGH_PROXY_INPUT 2>/dev/null || :
+    "$tool" -w 5 -t filter -F AGH_PROXY_INPUT
+    "$tool" -w 5 -t filter -A AGH_PROXY_INPUT -i lo -j RETURN
+    "$tool" -w 5 -t filter -A AGH_PROXY_INPUT -p "$icmp_p" -j RETURN
+    "$tool" -w 5 -t filter -A AGH_PROXY_INPUT -d "$localhost" -j DROP
+    "$tool" -w 5 -t filter -I INPUT -j AGH_PROXY_INPUT
+  fi
+
+  if [ "$family" = "4" ] && table_available "$IPTABLES" nat; then
+    "$IPTABLES" -w 5 -t nat -A OUTPUT -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null || :
+    "$IPTABLES" -w 5 -t nat -A PREROUTING -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null || :
+  fi
+  return 0
+}
+
+start_redirect_v4() {
+  local subnet ap uids uid
+  table_available "$IPTABLES" nat || return 1
+  "$IPTABLES" -w 5 -t nat -N AGH_PROXY_LOCAL4 2>/dev/null || :
+  "$IPTABLES" -w 5 -t nat -F AGH_PROXY_LOCAL4
+
+  "$IPTABLES" -w 5 -t nat -N AGH_PROXY_EXT 2>/dev/null || :
+  "$IPTABLES" -w 5 -t nat -F AGH_PROXY_EXT
+  "$IPTABLES" -w 5 -t nat -A AGH_PROXY_EXT -p tcp --dport 53 -j RETURN
+  for subnet in $INTRANET_V4; do
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_EXT -d "$subnet" -j RETURN
+  done
+  "$IPTABLES" -w 5 -t nat -A AGH_PROXY_EXT -j AGH_PROXY_LOCAL4
+  "$IPTABLES" -w 5 -t nat -A AGH_PROXY_EXT -p tcp -i lo -j REDIRECT --to-ports "$redir_port" || return 1
+  if [ "$enable_ap_proxy" = "true" ]; then
+    for ap in $AP_IFACES; do
+      "$IPTABLES" -w 5 -t nat -A AGH_PROXY_EXT -p tcp -i "$ap" -j REDIRECT --to-ports "$redir_port"
+    done
+  fi
+  "$IPTABLES" -w 5 -t nat -I PREROUTING -j AGH_PROXY_EXT || return 1
+
+  "$IPTABLES" -w 5 -t nat -N AGH_PROXY_LOC 2>/dev/null || :
+  "$IPTABLES" -w 5 -t nat -F AGH_PROXY_LOC
+  "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOC -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN
+  "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOC -p tcp --dport 53 -j RETURN
+  for subnet in $INTRANET_V4; do
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOC -d "$subnet" -j RETURN
+  done
+  "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOC -j AGH_PROXY_LOCAL4
+
+  uids=$(resolve_app_uids)
+  if [ "$proxy_mode" = "whitelist" ]; then
+    for uid in $uids; do
+      "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOC -p tcp -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$redir_port"
+    done
+  else
+    if [ "$proxy_mode" = "blacklist" ] && [ -n "$uids" ]; then
+      "$IPTABLES" -w 5 -t nat -N AGH_PROXY_BYPASS 2>/dev/null || :
+      "$IPTABLES" -w 5 -t nat -F AGH_PROXY_BYPASS
+      for uid in $uids; do
+        "$IPTABLES" -w 5 -t nat -A AGH_PROXY_BYPASS -m owner --uid-owner "$uid" -j ACCEPT
+      done
+      "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOC -j AGH_PROXY_BYPASS
+    fi
+    "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOC -p tcp -j REDIRECT --to-ports "$redir_port"
+  fi
+  "$IPTABLES" -w 5 -t nat -I OUTPUT -j AGH_PROXY_LOC || return 1
+
+  if table_available "$IPTABLES" filter; then
+    "$IPTABLES" -w 5 -t filter -N AGH_PROXY_INPUT 2>/dev/null || :
+    "$IPTABLES" -w 5 -t filter -F AGH_PROXY_INPUT
+    "$IPTABLES" -w 5 -t filter -A AGH_PROXY_INPUT -i lo -j RETURN
+    "$IPTABLES" -w 5 -t filter -A AGH_PROXY_INPUT -p icmp -j RETURN
+    "$IPTABLES" -w 5 -t filter -A AGH_PROXY_INPUT -d 127.0.0.1 -j DROP
+    "$IPTABLES" -w 5 -t filter -I INPUT -j AGH_PROXY_INPUT
+  fi
+  "$IPTABLES" -w 5 -t nat -A OUTPUT -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null || :
+  "$IPTABLES" -w 5 -t nat -A PREROUTING -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null || :
+  return 0
+}
+
+enable_proxy_rules() {
+  local eff
+  load_box_config
+  destroy_proxy_rules
+  optimize_kernel
+  eff=$proxy_method
+
+  if [ "$proxy_method" = "TUN" ]; then
+    tun_forward_enable || { destroy_proxy_rules; return 1; }
+    echo "TUN" > "$METHOD_FILE"
+    log "TUN proxy rules enabled"
+    return 0
+  fi
+
+  if [ "$proxy_method" = "TPROXY" ]; then
+    if check_tproxy_support "$IPTABLES"; then
+      if start_tproxy_family 4; then
+        if [ "$ipv6" = "enable" ] && check_tproxy_support "$IP6TABLES"; then
+          start_tproxy_family 6 || log "warning: IPv6 TPROXY rules failed; IPv4 TPROXY stays active"
+        fi
+        eff="TPROXY"
+      else
+        log "IPv4 TPROXY failed; falling back to REDIRECT"
+        destroy_proxy_rules
+        eff="REDIRECT_FALLBACK"
+      fi
+    else
+      log "kernel does not support TPROXY; falling back to REDIRECT"
+      eff="REDIRECT_FALLBACK"
+    fi
+  fi
+
+  if [ "$eff" != "TPROXY" ]; then
+    start_redirect_v4 || { destroy_proxy_rules; return 1; }
+    if [ "$proxy_method" = "MIXED" ]; then
+      tun_forward_enable || log "warning: MIXED TUN forward unavailable"
+      eff="MIXED"
+    fi
+  fi
+
+  sync_local_ips
+  echo "$eff" > "$METHOD_FILE"
+  log "proxy rules enabled (effective=$eff mode=$proxy_mode ipv6=$ipv6)"
+  return 0
+}
+
+check_proxy_rules_ok() {
+  local eff
+  eff=$(cat "$METHOD_FILE" 2>/dev/null)
+  case "$eff" in
+    TPROXY)
+      "$IPTABLES" -w 5 -t mangle -C OUTPUT -j AGH_PROXY_LOC >/dev/null 2>&1 &&
+      "$IPTABLES" -w 5 -t mangle -C PREROUTING -j AGH_PROXY_EXT >/dev/null 2>&1 &&
+      "$SYS_IP" rule show 2>/dev/null | grep -q "lookup $TABLE_ID"
+      ;;
+    REDIRECT|REDIRECT_FALLBACK|MIXED)
+      "$IPTABLES" -w 5 -t nat -C OUTPUT -j AGH_PROXY_LOC >/dev/null 2>&1 &&
+      "$IPTABLES" -w 5 -t nat -C PREROUTING -j AGH_PROXY_EXT >/dev/null 2>&1
+      ;;
+    TUN)
+      load_box_config
+      "$SYS_IP" link show "$tun_device" >/dev/null 2>&1
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+cmd_start() {
+  ensure_proxy_dir || { echo "failed: 无法初始化代理目录"; return 1; }
+  load_box_config
+  start_mihomo || return 1
+  if ! enable_proxy_rules; then
+    stop_mihomo
+    echo "failed: 代理防火墙规则安装失败，已安全回滚"
+    return 1
+  fi
+  apply_dns_mode
+  : > "$DESIRED_FILE"
+  echo "running"
+  return 0
+}
+
+cmd_stop() {
+  rm -f "$DESIRED_FILE"
+  remove_dns_synergy
+  destroy_proxy_rules
+  stop_mihomo
+  am broadcast -a android.intent.action.CLEAR_DNS_CACHE >/dev/null 2>&1 || :
+  echo "stopped"
+  return 0
+}
+
+cmd_reload() {
+  ensure_proxy_dir || { echo "failed: 代理目录不可用"; return 1; }
+  load_box_config
+  if ! is_mihomo_running; then
+    echo "stopped"
+    return 0
+  fi
+  if ! "$MIHOMO_BIN" -t -d "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+    local reason
+    reason=$(tail -n 5 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ' | cut -c1-220)
+    echo "failed: 配置校验失败（$reason）"
+    return 1
+  fi
+  if ! "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" PUT "/configs?force=true" "{\"path\":\"$CONFIG_YAML\"}" >> "$LOG_FILE" 2>&1; then
+    log "Mihomo Unix API hot reload failed; restarting core"
+    stop_mihomo
+    start_mihomo || return 1
+  fi
+  enable_proxy_rules || { echo "failed: 规则刷新失败"; return 1; }
+  apply_dns_mode
+  echo "reloaded"
+  return 0
+}
+
+cmd_status() {
+  ensure_proxy_dir >/dev/null 2>&1 || :
+  load_box_config
+  local pid="" running=0 mem_kb=0 uptime="" eff="" synergy="inactive" rules_ok=0
+  local sub_count=0 app_count=0 ext_compat="disabled" core_ver="v1.19.35"
+
+  if pid=$(mihomo_pid 2>/dev/null); then
+    running=1
+    mem_kb=$(awk '/VmRSS:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null)
+    [ -n "$mem_kb" ] || mem_kb=0
+    uptime=$(/system/bin/ps -p "$pid" -o etime= 2>/dev/null | tr -d ' ')
+    check_proxy_rules_ok && rules_ok=1
+  fi
+  eff=$(cat "$METHOD_FILE" 2>/dev/null)
+  [ -n "$eff" ] || eff=$proxy_method
+  [ -s "$SYNERGY_FILE" ] && synergy=$(cat "$SYNERGY_FILE" 2>/dev/null)
+  [ "$running" = "1" ] || synergy="inactive"
+  if [ -s "$SUBS_TSV" ]; then
+    sub_count=$(awk 'NF {n++} END {print n+0}' "$SUBS_TSV" 2>/dev/null)
+  fi
+  if [ -s "$APPS_LIST" ]; then
+    app_count=$(awk 'NF {n++} END {print n+0}' "$APPS_LIST" 2>/dev/null)
+  fi
+  if [ -f "$DATA_DIR/proxy-compat/enabled" ]; then
+    if [ "$running" = "1" ]; then ext_compat="paused"; else ext_compat="active"; fi
+  fi
+  echo "running=$running"
+  echo "pid=${pid:-0}"
+  echo "uptime=$uptime"
+  echo "mem_kb=$mem_kb"
+  echo "method=$proxy_method"
+  echo "effective_method=$eff"
+  echo "proxy_mode=$proxy_mode"
+  echo "ipv6=$ipv6"
+  echo "ap_proxy=$enable_ap_proxy"
+  echo "auto_start=$auto_start"
+  echo "allow_lan=$allow_lan"
+  echo "mixed_port=$mixed_port"
+  echo "dns_port=$dns_port"
+  echo "user_agent=$user_agent"
+  echo "dns_synergy=$synergy"
+  echo "external_compat=$ext_compat"
+  echo "sub_count=$sub_count"
+  echo "app_count=$app_count"
+  echo "rules_ok=$rules_ok"
+  echo "core_version=$core_ver"
+}
+
+cmd_config_get() {
+  ensure_proxy_dir >/dev/null 2>&1 || return 1
+  load_box_config
+  echo "proxy_method=$proxy_method"
+  echo "proxy_mode=$proxy_mode"
+  echo "ipv6=$ipv6"
+  echo "enable_ap_proxy=$enable_ap_proxy"
+  echo "ap_bypass_dns=$ap_bypass_dns"
+  echo "auto_start=$auto_start"
+  echo "mixed_port=$mixed_port"
+  echo "allow_lan=$allow_lan"
+  echo "user_agent=$user_agent"
+}
+
+cmd_config_set() {
+  ensure_proxy_dir || return 1
+  local prev_mixed prev_method
+  load_box_config
+  prev_mixed=$mixed_port
+  prev_method=$proxy_method
+
+  local out
+  out=$(helper_call config-set "$BOX_CONFIG" "$CONFIG_YAML" "$SUBS_TSV" "$APPS_LIST" "$1" 2>&1) || {
+    echo "failed: $out"
+    return 1
+  }
+  load_box_config
+  if is_mihomo_running; then
+    if [ "$prev_mixed" != "$mixed_port" ] || [ "$prev_method" != "$proxy_method" ]; then
+      cmd_stop >/dev/null 2>&1
+      cmd_start || return 1
+    else
+      cmd_reload || return 1
+    fi
+  fi
+  echo "saved"
+}
+
+cmd_subs_get() {
+  ensure_proxy_dir >/dev/null 2>&1 || return 1
+  [ -s "$SUBS_TSV" ] && cat "$SUBS_TSV"
+  return 0
+}
+
+cmd_subs_set() {
+  ensure_proxy_dir || return 1
+  local out
+  out=$(helper_call subs-set "$SUBS_TSV" "$CONFIG_YAML" "$BOX_CONFIG" "$1" 2>&1) || {
+    echo "failed: $out"
+    return 1
+  }
+  if is_mihomo_running; then
+    cmd_reload || return 1
+  fi
+  echo "saved"
+}
+
+cmd_apps_get() {
+  ensure_proxy_dir >/dev/null 2>&1 || return 1
+  [ -s "$APPS_LIST" ] && cat "$APPS_LIST"
+  return 0
+}
+
+cmd_apps_set() {
+  ensure_proxy_dir || return 1
+  local out
+  out=$(helper_call apps-set "$APPS_LIST" "$CONFIG_YAML" "$BOX_CONFIG" "$1" 2>&1) || {
+    echo "failed: $out"
+    return 1
+  }
+  if is_mihomo_running; then
+    load_box_config
+    if [ "$proxy_method" = "TUN" ] || [ "$proxy_method" = "MIXED" ]; then
+      cmd_reload || return 1
+    else
+      enable_proxy_rules || return 1
+      apply_dns_mode
+    fi
+  fi
+  echo "saved"
+}
+
+cmd_rules_get() {
+  ensure_proxy_dir >/dev/null 2>&1 || return 1
+  [ -f "$CUSTOM_RULES" ] && cat "$CUSTOM_RULES"
+  return 0
+}
+
+cmd_rules_set() {
+  ensure_proxy_dir || return 1
+  local out
+  out=$(helper_call rules-set "$CUSTOM_RULES" "$1" 2>&1) || {
+    echo "failed: $out"
+    return 1
+  }
+  if is_mihomo_running; then
+    cmd_reload || return 1
+  fi
+  echo "saved"
+}
+
+cmd_reset_config() {
+  ensure_proxy_dir || return 1
+  [ -s "$TEMPLATE_DIR/config.yaml" ] || { echo "failed: 模板配置缺失"; return 1; }
+  cp -f "$CONFIG_YAML" "$CONFIG_YAML.bak" 2>/dev/null || :
+  cp -f "$TEMPLATE_DIR/config.yaml" "$CONFIG_YAML"
+  chmod 600 "$CONFIG_YAML" 2>/dev/null
+  helper_call sync-all "$BOX_CONFIG" "$CONFIG_YAML" "$SUBS_TSV" "$APPS_LIST" >> "$LOG_FILE" 2>&1 || :
+  if is_mihomo_running; then
+    cmd_reload || return 1
+  fi
+  echo "reset"
+}
+
+cmd_logs() {
+  echo "=== 代理控制日志 ==="
+  [ -r "$LOG_FILE" ] && tail -n 60 "$LOG_FILE" 2>/dev/null || echo "（暂无日志）"
+  echo ""
+  echo "=== Mihomo 内核日志 ==="
+  [ -r "$MIHOMO_LOG" ] && tail -n 80 "$MIHOMO_LOG" 2>/dev/null || echo "（暂无日志）"
+}
+
+cmd_check() {
+  ensure_proxy_dir >/dev/null 2>&1 || :
+  load_box_config
+  echo "内核文件: $([ -x "$MIHOMO_BIN" ] && echo 正常 || echo 缺失)"
+  echo "启动器: $([ -x "$AGHRUN_BIN" ] && echo 正常 || echo 缺失)"
+  echo "控制通道: Unix Domain Socket（零 TCP 控制端口占用）"
+  echo "离线 ASN: $([ -s "$PROXY_DIR/ASN.mmdb" ] && echo 就绪 || echo 缺失)"
+  echo "规则集数: $(ls -1 "$PROXY_DIR"/rules/*.mrs "$PROXY_DIR"/rules/*.list 2>/dev/null | wc -l | tr -d ' ')"
+  if "$MIHOMO_BIN" -t -d "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+    echo "配置校验: 通过"
+  else
+    echo "配置校验: 失败 - $(tail -n 3 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ')"
+  fi
+  echo "内核 TPROXY: $(check_tproxy_support "$IPTABLES" && echo 支持 || echo 不支持，将自动降级 REDIRECT)"
+  if is_mihomo_running; then
+    echo "运行状态: 运行中 (PID $(mihomo_pid))"
+    echo "规则自检: $(check_proxy_rules_ok && echo 正常 || echo 异常)"
+    echo "DNS 协同: $(cat "$SYNERGY_FILE" 2>/dev/null || echo unknown)"
+  else
+    echo "运行状态: 已停止"
+  fi
+}
+
+cmd_on_agh_start() {
+  [ -f "$DESIRED_FILE" ] && is_mihomo_running || return 0
+  apply_dns_mode
+}
+
+cmd_on_agh_stop() {
+  if [ -f "$SYNERGY_BACKUP" ]; then
+    helper_call agh-synergy-disable "$AGH_CONFIG" "$SYNERGY_BACKUP" >> "$LOG_FILE" 2>&1 || :
+  fi
+  if [ -f "$DESIRED_FILE" ] && is_mihomo_running; then
+    load_box_config
+    install_standalone_dns_rules
+    echo "standalone" > "$SYNERGY_FILE"
+  fi
+}
+
+cmd_sync() {
+  [ -f "$DESIRED_FILE" ] || return 0
+  load_box_config
+  if ! is_mihomo_running; then
+    log "mihomo crashed; attempting recovery"
+    start_mihomo || return 1
+    enable_proxy_rules || return 1
+    apply_dns_mode
+    return 0
+  fi
+  sync_local_ips
+  if ! check_proxy_rules_ok; then
+    log "proxy iptables rules drifted; rebuilding"
+    enable_proxy_rules || :
+  fi
+  local cur_syn
+  cur_syn=$(cat "$SYNERGY_FILE" 2>/dev/null)
+  if is_agh_running; then
+    ensure_agh_dns_exempt_mihomo
+    [ "$cur_syn" = "active" ] || apply_dns_mode
+  else
+    [ "$cur_syn" = "standalone" ] || apply_dns_mode
+  fi
+}
+
+cmd_boot_start() {
+  ensure_proxy_dir >/dev/null 2>&1 || return 0
+  load_box_config
+  [ "$auto_start" = "true" ] || return 0
+  is_mihomo_running && return 0
+  cmd_start >> "$LOG_FILE" 2>&1
+}
+
+case "$1" in
+  detach|start|stop|restart|reload|config-set|subs-set|apps-set|rules-set|reset-config|on-agh-start|on-agh-stop|sync|boot-start)
+    acquire_box_lock 20 "$1" || { echo busy; exit 75; }
+    [ -x "$BOX_CTL" ] || exit 69
+    ;;
+esac
+
+case "$1" in
+  detach)
+    if is_mihomo_running || [ -f "$DESIRED_FILE" ] || [ -f "$SYNERGY_BACKUP" ]; then
+      echo "请先在代理页面停止代理，再移除插件"
+      exit 1
+    fi
+    mv "$BOX_DIR" "$DATA_DIR/plugins/.removed" || exit 1 ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_stop >/dev/null 2>&1; cmd_start ;;
+  reload) cmd_reload ;;
+  status) cmd_status ;;
+  config-get) cmd_config_get ;;
+  config-set) cmd_config_set "$2" ;;
+  subs-get) cmd_subs_get ;;
+  subs-set) cmd_subs_set "$2" ;;
+  apps-get) cmd_apps_get ;;
+  apps-set) cmd_apps_set "$2" ;;
+  rules-get) cmd_rules_get ;;
+  rules-set) cmd_rules_set "$2" ;;
+  reset-config) cmd_reset_config ;;
+  logs) cmd_logs ;;
+  check) cmd_check ;;
+  on-agh-start) cmd_on_agh_start ;;
+  on-agh-stop) cmd_on_agh_stop ;;
+  sync) cmd_sync ;;
+  boot-start) cmd_boot_start ;;
+  *) echo "Usage: $0 {start|stop|restart|reload|status|config-get|config-set|subs-get|subs-set|apps-get|apps-set|rules-get|rules-set|reset-config|logs|check|on-agh-start|on-agh-stop|sync|boot-start}"; exit 64 ;;
+esac

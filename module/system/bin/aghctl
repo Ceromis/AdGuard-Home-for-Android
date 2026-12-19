@@ -26,7 +26,6 @@ MODDIR=${AGH_MODDIR:-${0%/*}/../..}                          # 模块根目录
 DATA_DIR=${AGH_DATA_DIR:-/data/adb/agh}                       # 数据持久化目录
 CONFIG=$DATA_DIR/AdGuardHome.yaml                              # AdGuard Home 配置文件
 TEMPLATE_CONFIG=$MODDIR/AdGuardHome.yaml                       # 模块内置模板配置(规则来源)
-FACTORY_RULES_BACKUP=$DATA_DIR/factory-user-rules.txt          # 出厂用户规则备份(恢复出厂用)
 AGH_BIN=$MODDIR/system/bin/AdGuardHome                        # AdGuard Home 二进制
 
 # --- 统一运行时状态 ---
@@ -48,7 +47,7 @@ IPTABLES=$(command -v iptables)                                # iptables 可执
 IP6TABLES=$(command -v ip6tables)                              # ip6tables 可执行文件
 
 # --- 辅助工具 ---
-PROXY_CTL=$MODDIR/system/bin/aghproxy                          # 代理兼容控制脚本
+PROXY_CTL=$MODDIR/system/bin/aghproxy                          # 外部代理兼容控制脚本
 APP_CLEANER=$MODDIR/system/bin/aghappclean                     # 系统策略清理器
 
 # --- 过滤器缓存 ---
@@ -181,12 +180,21 @@ seed_filter_cache() {
   local filter_id source target tmp copied=1 failed=0 refreshed
   refreshed=$(state_get seeds_20261214)
   mkdir -p "$FILTER_CACHE_DIR" || return 2
-  for filter_id in 1721861844 1721861846 1735560833 1735560834; do
+  for filter_id in 1721861844 1721861846 1735560833 1735560834 1797552001 1797552002; do
     source=$SEED_FILTER_DIR/$filter_id.txt
     target=$FILTER_CACHE_DIR/$filter_id.txt
     if [ -f "$target" ] && [ -s "$target" ]; then
       [ "$refreshed" != 1 ] && is_old_seed "$filter_id" "$target" || continue
     fi
+    case "$filter_id" in
+      1797552001|1797552002)
+        # Avoid seeding a different subscription that uses the same ID.
+        if grep -q "^    id: $filter_id$" "$CONFIG"; then
+          local expected_url
+          expected_url=$(awk -v id="$filter_id" '$1=="url:" {url=$2} $1=="id:" && $2==id {print url}' "$TEMPLATE_CONFIG")
+          awk -v id="$filter_id" -v u="$expected_url" '$1=="url:" {url=$2} $1=="id:" && $2==id && url==u {ok=1} END {exit !ok}' "$CONFIG" || continue
+        fi ;;
+    esac
     tmp=$target.tmp.$$
     if [ -s "$source" ] && [ ! -d "$target" ] &&
        cp "$source" "$tmp" && [ -s "$tmp" ] && chmod 600 "$tmp" &&
@@ -205,40 +213,6 @@ seed_filter_cache() {
 }
 
 # ------------------------------------------------------------------------------
-# factory_rules - 获取出厂时保存的用户规则
-# 功能：返回安装时保存的用户自定义规则
-#       用于"恢复出厂规则"功能
-# ------------------------------------------------------------------------------
-factory_rules() {
-  local backup=$DATA_DIR/factory-user-rules.txt
-  [ -s "$backup" ] || { echo factory-rules-backup-missing; return 1; }
-  cat "$backup"
-}
-
-refresh_factory_rules() {
-  local version temp=$FACTORY_RULES_BACKUP.tmp.$$
-  version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" | head -n 1)
-  [ -n "$version" ] || return 1
-  if [ -s "$FACTORY_RULES_BACKUP" ] && [ "$(state_get rules_version)" = "$version" ]; then
-    return 0
-  fi
-  awk '
-    /^user_rules:/ { found = 1; next }
-    found && /^[^[:space:]#]/ { exit }
-    found && /^  - / {
-      sub(/^  - /, "")
-      if ($0 ~ /^\047.*\047$/) {
-        $0 = substr($0, 2, length($0) - 2)
-        gsub(/\047\047/, "\047")
-      }
-      print
-    }
-  ' "$TEMPLATE_CONFIG" > "$temp" &&
-    [ -s "$temp" ] && chmod 600 "$temp" &&
-    mv -f "$temp" "$FACTORY_RULES_BACKUP" || { rm -f "$temp"; return 1; }
-  state_set rules_version "$version"
-}
-
 # Android keeps DNS servers per network in netd.  iptables cannot see IPv6
 # resolver traffic on devices whose kernels do not expose an IPv6 nat table,
 # so use the tiny Java helper bundled in the module.  The installed companion
@@ -974,6 +948,18 @@ proxy_control() {
   "$PROXY_CTL" "$@"
 }
 
+box_control() {
+  if [ ! -x "$BOX_CTL" ]; then
+    case "$1" in on-agh-*|sync) return 0 ;; esac
+    echo "请先安装代理插件"; return 69
+  fi
+  "$BOX_CTL" "$@"
+}
+
+box_desired() {
+  [ -x "$BOX_CTL" ] && [ -f "$DATA_DIR/proxy/run/desired" ]
+}
+
 hotspot_active() {
   # Xiaomi creates wlan2 for the SoftAP; other Android builds use softap0 or
   # ap_br_* names.  Do not mutate resolver or firewall state while tethering
@@ -1031,9 +1017,12 @@ reset_browser_network_state() {
 sync_all() {
   local resolver_result=0
   sync_ipv6_dns_fallback || log "IPv6 DNS fallback synchronization failed"
-  proxy_control sync >/dev/null 2>&1 || log "proxy compatibility sync failed"
+  if ! box_desired; then
+    proxy_control sync >/dev/null 2>&1 || log "proxy compatibility sync failed"
+  fi
   resolver_sync || resolver_result=$?
   start_app_cleaner
+  box_control sync >/dev/null 2>&1 || log "built-in proxy sync failed"
   return "$resolver_result"
 }
 
@@ -1087,7 +1076,7 @@ table_available() {
   local tool=$1
   local table=$2
   [ -n "$tool" ] || return 1
-  "$tool" -w 2 -t "$table" -L >/dev/null 2>&1
+  "$tool" -w 2 -t "$table" -nL >/dev/null 2>&1
 }
 
 delete_output_jump() {
@@ -1148,8 +1137,10 @@ setup_chain() {
   [ -n "$tool" ] || return 1
   table_available "$tool" nat || return 1
   remove_legacy_redirects "$tool"
-  "$tool" -w 2 -t nat -N "$chain" 2>/dev/null || "$tool" -w 2 -t nat -L "$chain" >/dev/null 2>&1 || return 1
+  "$tool" -w 2 -t nat -N "$chain" 2>/dev/null || "$tool" -w 2 -t nat -nL "$chain" >/dev/null 2>&1 || return 1
   "$tool" -w 2 -t nat -F "$chain" 2>/dev/null || return 1
+  # 内置 Mihomo 以 0:3005 (root:net_admin) 运行，豁免其直连 DNS 避免与 AGH 协同形成回环。
+  "$tool" -w 2 -t nat -A "$chain" -m owner --uid-owner 0 --gid-owner 3005 -j RETURN 2>/dev/null || :
   for address in "$@"; do
     "$tool" -w 2 -t nat -A "$chain" -d "$address" -j RETURN 2>/dev/null || return 1
   done
@@ -1261,6 +1252,7 @@ setup_ipv6_fallback() {
   table_available "$tool" filter || return 1
   remove_ipv6_fallback "$tool"
   "$tool" -w 2 -t filter -N AGH_DNS6_BLOCK 2>/dev/null || return 1
+  "$tool" -w 2 -t filter -A AGH_DNS6_BLOCK -m owner --uid-owner 0 --gid-owner 3005 -j RETURN 2>/dev/null || :
   for address in "$@"; do
     "$tool" -w 2 -t filter -A AGH_DNS6_BLOCK -d "$address" -j RETURN 2>/dev/null || {
       remove_ipv6_fallback "$tool"; return 1;
@@ -1347,6 +1339,7 @@ install_rules() {
 # 用途：服务停止、卸载时调用
 # ------------------------------------------------------------------------------
 remove_iptables_rules() {
+  app_relay_stop
   if [ -f "$APP_MARK" ]; then state_set resolver_active 0; rm -f "$APP_MARK"; fi
   remove_chain "$IPTABLES" nat AGH_DNS
   if table_available "$IPTABLES" nat; then
@@ -1379,12 +1372,27 @@ has_current_launch_environment() {
 }
 
 # Apply the release delta just once. Never replace user choices on later starts.
-refresh_defaults_20261214() {
-  local candidate=$CONFIG.defaults.$$ backup=$CONFIG.beta7.bak
-  local script=$MODDIR/system/etc/agh-defaults-20261214.awk check changed=1
-  [ "$(state_get defaults_20261214)" != 1 ] || return 1
+refresh_defaults_20261218() {
+  local candidate=$CONFIG.defaults.$$ backup=$CONFIG.pre-20261218.bak
+  local script=$MODDIR/system/etc/agh-defaults.awk check changed=1
+  [ "$(state_get defaults_ceromis_20261218)" != 1 ] || return 1
   [ -s "$script" ] && [ -s "$CONFIG" ] || return 2
-  (umask 077; awk -f "$script" "$CONFIG" "$CONFIG" > "$candidate") ||
+  local digest stock_prefix=0
+  # Only remove the original 1308 factory entries. Keep appended personal rules.
+  if [ -s "$FILTER_CACHE_DIR/1797552001.txt" ] && [ -s "$FILTER_CACHE_DIR/1797552002.txt" ]; then
+    digest=$(awk '
+      /^user_rules:[ \t]*$/ { inside=1; next }
+      inside && /^[^[:space:]#]/ { exit }
+      inside && /^  - / {
+        sub(/^  - /,"")
+        if ($0 ~ /^\047.*\047$/ || $0 ~ /^".*"$/) $0=substr($0,2,length($0)-2)
+        print
+        if (++n==1308) exit
+      }
+    ' "$CONFIG" | sha256sum 2>/dev/null)
+    [ "${digest%% *}" = 4098c90e0d0929d811718a813b7cacd2527c06976f5b012deecd8e625b588d5e ] && stock_prefix=1
+  fi
+  (umask 077; awk -v stock_prefix="$stock_prefix" -f "$script" "$TEMPLATE_CONFIG" "$CONFIG" "$CONFIG" > "$candidate") ||
     { rm -f "$candidate"; return 2; }
   if ! cmp -s "$candidate" "$CONFIG"; then
     check=$(mktemp -d "$DATA_DIR/work/check-defaults.XXXXXX") || { rm -f "$candidate"; return 2; }
@@ -1400,12 +1408,12 @@ refresh_defaults_20261214() {
         { rm -f "$candidate" "$backup.tmp.$$"; return 2; }
     fi
     chmod 600 "$candidate" && mv -f "$candidate" "$CONFIG" || { rm -f "$candidate"; return 2; }
-    log "applied 20261214 DoH defaults"
+    log "updated matching stock DNS or filter defaults (20261218)"
     changed=0
   else
     rm -f "$candidate"
   fi
-  state_set defaults_20261214 1 || log "could not record defaults migration"
+  state_set defaults_ceromis_20261218 1 || log "could not record defaults migration"
   return "$changed"
 }
 
@@ -1486,7 +1494,11 @@ migrate_config() {
     log "configuration migration and built-in rule repair completed"
     changed=0
   fi
-  refresh_defaults_20261214 && changed=0
+  refresh_defaults_20261218
+  case "$?" in
+    0) changed=0 ;;
+    2) log "defaults migration deferred; keeping current settings" ;;
+  esac
   return "$changed"
 }
 
@@ -1590,6 +1602,17 @@ start() {
     echo "$config_error"
     return 1
   }
+  # A previous bundled or removed proxy may have left a local-only upstream.
+  local saved_dns=$DATA_DIR/proxy/run/agh-dns-backup.conf
+  if [ ! -x "$BOX_CTL" ] && [ -s "$saved_dns" ] && ! is_running; then
+    if resolver_helper && CLASSPATH="$DNS_HELPER_APK" "$APP_PROCESS" /system/bin com.adguardhome.android.BuiltInProxyHelper agh-synergy-disable "$CONFIG" "$saved_dns" >> "$LOG_FILE" 2>&1; then
+      rm -f "$DATA_DIR/proxy/run/dns_synergy" "$DATA_DIR/proxy/run/desired"
+      log "restored DNS upstreams after proxy removal"
+    else
+      log "proxy DNS restore failed; backup retained"
+      return 1
+    fi
+  fi
   state_set disabled_boot_id ''
   # Restore a resolver takeover left by a crash before changing interception.
   # A failed restore is retained and retried after the local DNS process starts.
@@ -1599,7 +1622,8 @@ start() {
     log "Android CA bundle unavailable; starting without SSL_CERT_FILE"
     CA_BUNDLE=''
   fi
-  refresh_factory_rules || log "failed to refresh factory rules backup"
+  # Retire the generated factory snapshot only. Personal rules live in YAML.
+  rm -f "$DATA_DIR/factory-user-rules.txt"
   seed_filter_cache
   local seeded=$?
   migrate_config
@@ -1625,7 +1649,10 @@ start() {
       else
         log "DNSResolver takeover is unavailable; keeping fail-open"
       fi
-      proxy_control sync >/dev/null 2>&1 || log "proxy compatibility sync failed"
+      if ! box_desired; then
+        proxy_control sync >/dev/null 2>&1 || log "proxy compatibility sync failed"
+      fi
+      box_control on-agh-start >/dev/null 2>&1 || log "built-in proxy DNS synergy activation failed"
       start_app_cleaner
       state_set status running
       echo running
@@ -1661,7 +1688,10 @@ start() {
       # DNS traffic will be intercepted via iptables redirect to port 5353
       log "DNSResolver takeover unavailable; using iptables fallback mode"
     fi
-    proxy_control sync >/dev/null 2>&1 || log "proxy compatibility sync failed"
+    if ! box_desired; then
+      proxy_control sync >/dev/null 2>&1 || log "proxy compatibility sync failed"
+    fi
+    box_control on-agh-start >/dev/null 2>&1 || log "built-in proxy DNS synergy activation failed"
     start_app_cleaner
     log "service started"
     echo running
@@ -1704,6 +1734,8 @@ start() {
 # ------------------------------------------------------------------------------
 stop() {
   state_set disabled_boot_id "$(current_boot_id 2>/dev/null)"
+  # 内置代理开启时先恢复 AGH 原始上游并切换为独立 DNS，避免停掉 AGH 后断网。
+  box_control on-agh-stop >/dev/null 2>&1 || log "built-in proxy pre-stop handoff failed"
   # Proxy configurations may use AdGuard Home as their only DNS upstream.
   # Restore them before stopping the local resolver.
   proxy_control suspend >/dev/null 2>&1 || log "proxy compatibility suspend failed"
@@ -1756,6 +1788,7 @@ restart_service() {
   # 用户主动重启:不跑 stop() 的断网校验/网络切换,避免恢复流程耗时或失败
   # 导致控制桥 RPC 超时、重启卡死;直接停掉核心再拉起。
   state_set disabled_boot_id ''
+  box_control on-agh-stop >/dev/null 2>&1 || log "built-in proxy pre-restart handoff failed"
   proxy_control suspend >/dev/null 2>&1 || log "proxy compatibility suspend failed"
   stop_app_cleaner || { echo private-dns-restore-failed; return 1; }
   # 尽力恢复原 DNS;即使失败也继续,因为 start 会立即重新接管。
@@ -1842,15 +1875,16 @@ export_logs() {
 }
 
 case "$1" in
-  start|stop|restart|rules|cleanup|recover|migrate|filter-seed|factory-rules|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
+  start|stop|restart|rules|cleanup|recover|migrate|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|box-start|box-stop|box-restart|box-reload|box-config-set|box-subs-set|box-apps-set|box-rules-set|box-reset-config|logs-clean|logs-export|port-set)
     mkdir -p "$DATA_DIR/logs" 2>/dev/null
     echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control action: $1" >> "$DATA_DIR/logs/control.log"
     ;;
 esac
 
 case "$1" in
-  supervisor-start|apps-add|apps-remove|apps-get|start|stop|restart|rules|cleanup|recover|migrate|sync|resolver-sync|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
-    acquire_control_lock "$1" || { echo busy; exit 75; } ;;
+  plugin-install|plugin-remove|supervisor-start|apps-add|apps-remove|apps-get|start|stop|restart|rules|cleanup|recover|migrate|sync|resolver-sync|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
+    acquire_control_lock "$1" || { echo busy; exit 75; }
+    app_migrate_list ;;
 esac
 
 case "$1" in
@@ -1882,7 +1916,6 @@ case "$1" in
       0|1) echo filter-cache-ready ;;
       *) echo filter-cache-failed; exit 1 ;;
     esac ;;
-  factory-rules) factory_rules ;;
   # cleanup is the supervisor's pre-start transaction.  Restoring proxy
   # configuration here causes a restore/re-apply restart loop.  Explicit
   # stop, recover, proxy-disable and uninstall still restore it.
@@ -1901,11 +1934,29 @@ case "$1" in
   proxy-subscription-set) proxy_control subscription-set "$2" ;;
   proxy-subscription-apply) proxy_control subscription-apply "$2" ;;
   proxy-subscription-delete) proxy_control subscription-delete ;;
+  plugin-status) plugin_status ;;
+  plugin-install|plugin-remove) . "$MODDIR/system/bin/aghplugins" || exit 1; plugin_action "$1" ;;
+  box-start) box_control start ;;
+  box-stop) box_control stop ;;
+  box-restart) box_control restart ;;
+  box-reload) box_control reload ;;
+  box-status) box_control status ;;
+  box-config-get) box_control config-get ;;
+  box-config-set) box_control config-set "$2" ;;
+  box-subs-get) box_control subs-get ;;
+  box-subs-set) box_control subs-set "$2" ;;
+  box-apps-get) box_control apps-get ;;
+  box-apps-set) box_control apps-set "$2" ;;
+  box-rules-get) box_control rules-get ;;
+  box-rules-set) box_control rules-set "$2" ;;
+  box-logs) box_control logs ;;
+  box-check) box_control check ;;
+  box-reset-config) box_control reset-config ;;
   logs-clean) clean_logs ;;
   diagnose)
     [ -r "$LOG_FILE" ] || exit 1
     missing=0
-    for id in 1721861844 1721861846 1735560833 1735560834; do
+    for id in 1721861844 1721861846 1735560833 1735560834 1797552001 1797552002; do
       [ -s "$FILTER_CACHE_DIR/$id.txt" ] || missing=$((missing+1))
     done
     tail -n 400 "$LOG_FILE" | awk -v missing="$missing" '
@@ -1951,5 +2002,5 @@ case "$1" in
     fi
     ;;
   migrate) migrate ;;
-  *) echo "Usage: $0 {start|stop|restart|status|rules|cleanup|network-info|migrate|filter-seed|factory-rules|proxy-enable|proxy-disable|proxy-status|proxy-sync|proxy-paths|proxy-path-add|proxy-path-delete|proxy-subscription|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|diagnose|logs-clean|logs-export|port-set|port-get}"; exit 64 ;;
+  *) echo "Usage: $0 {start|stop|restart|status|rules|cleanup|network-info|migrate|filter-seed|proxy-enable|proxy-disable|proxy-status|proxy-sync|proxy-paths|proxy-path-add|proxy-path-delete|proxy-subscription|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|diagnose|logs-clean|logs-export|port-set|port-get}"; exit 64 ;;
 esac

@@ -19,7 +19,7 @@ DATA_DIR=/data/adb/agh                           # 数据持久化目录，存�
 AGH_BIN=$MODDIR/system/bin/AdGuardHome            # AdGuard Home 二进制文件路径
 CTL=$MODDIR/system/bin/aghctl                     # 控制脚本路径，用于管理服务生命周期
 BRIDGE=$MODDIR/system/bin/aghbridge               # 原生控制桥二进制，监听本地端口接受控制命令
-PROXY_CTL=$MODDIR/system/bin/aghproxy             # 代理兼容控制脚本
+PROXY_CTL=$MODDIR/system/bin/aghproxy             # 外部代理兼容控制脚本
 
 # ------------------------------------------------------------------------------
 # 进程 ID 文件和状态文件
@@ -75,6 +75,10 @@ fi
 echo "$$" > "$DATA_DIR/work/supervisor.pid" || exit 1
 . "$AGH_STATE_LIB" 2>/dev/null || exit 1
 state_init >/dev/null 2>&1 || :
+if [ -x "$BOX_CTL" ]; then
+  sh "$MODDIR/system/bin/aghtun" "$BOX_DIR" "$DATA_DIR" ||
+    echo "Proxy profile migration failed; original configuration retained" >> "$DATA_DIR/logs/service.log"
+fi
 # 状态文件由 aghstate 串行写入，避免删除并发写入的临时文件。
 
 # ------------------------------------------------------------------------------
@@ -173,15 +177,17 @@ watch_proxy_state() {
   local result
   trap 'exit 0' HUP INT TERM
   while module_present; do
-    result=$("$PROXY_CTL" watch 2>/dev/null) || result=
-    case "$result" in
-      "active detected="*)
-        # VPN 网络出现或消失会改变 Android 的活动 netId
-        # 在代理配置事务释放锁后立即重新安装拦截规则并重新绑定 DNSResolver
-        "$CTL" rules >> "$DATA_DIR/logs/service.log" 2>&1 || \
-          echo "$(portable_date '+%Y-%m-%d %H:%M:%S') resolver refresh after proxy transition failed" >> "$DATA_DIR/logs/service.log"
-        ;;
-    esac
+    if [ ! -x "$BOX_CTL" ] || [ ! -f "$DATA_DIR/proxy/run/desired" ]; then
+      result=$("$PROXY_CTL" watch 2>/dev/null) || result=
+      case "$result" in
+        "active detected="*)
+          # VPN 网络出现或消失会改变 Android 的活动 netId
+          # 在代理配置事务释放锁后立即重新安装拦截规则并重新绑定 DNSResolver
+          "$CTL" rules >> "$DATA_DIR/logs/service.log" 2>&1 || \
+            echo "$(portable_date '+%Y-%m-%d %H:%M:%S') resolver refresh after proxy transition failed" >> "$DATA_DIR/logs/service.log"
+          ;;
+      esac
+    fi
     portable_sleep 3
   done
 }
@@ -258,6 +264,7 @@ cleanup_on_exit() {
   [ -n "$LOG_MAINT_PID" ] && kill "$LOG_MAINT_PID" 2>/dev/null  # 停止日志维护子进程
   [ -n "$PROXY_WATCH_PID" ] && kill "$PROXY_WATCH_PID" 2>/dev/null  # 停止代理监控子进程
   module_present || exit 0
+  [ -x "$BOX_CTL" ] && "$BOX_CTL" stop >> "$DATA_DIR/logs/service.log" 2>&1
   stop_bridge                                                    # 停止控制桥
   "$CTL" stop >> "$DATA_DIR/logs/service.log" 2>&1               # 停止 AdGuard Home 服务
   echo "$(portable_date '+%Y-%m-%d %H:%M:%S') service supervisor stopped" >> "$DATA_DIR/logs/service.log"
@@ -313,6 +320,11 @@ if [ -n "$disabled_id" ] && [ "$disabled_id" != "$boot_id" ]; then
   state_set disabled_boot_id ''
 fi
 
+# 如用户启用了内置代理开机自启，等待 AdGuard Home 初步就绪后再拉起代理实现 DNS 协同。
+if [ -x "$BOX_CTL" ]; then
+  ( portable_sleep 6; "$BOX_CTL" boot-start >> "$DATA_DIR/logs/service.log" 2>&1 ) 8>&- &
+fi
+
 # ==============================================================================
 # 主监督循环
 # ==============================================================================
@@ -354,7 +366,11 @@ while :; do
       manual_cleaned=1
     fi
     failures=0
-    sync_ticks=0
+    sync_ticks=$((sync_ticks + 1))
+    if [ "$sync_ticks" -ge 2 ]; then
+      [ -x "$BOX_CTL" ] && [ -f "$DATA_DIR/proxy/run/desired" ] && "$BOX_CTL" sync >> "$DATA_DIR/logs/service.log" 2>&1
+      sync_ticks=0
+    fi
 
   elif ! service_running; then
     # ----------------------------------------------------------------

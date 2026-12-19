@@ -72,6 +72,9 @@ restore_ifw() {
 #   2. 停止 AdGuard Home 服务（包括 DNS 恢复）
 #   3. 清理 iptables 规则和 DNS 接管状态
 # ==============================================================================
+if [ -x "$BOX_CTL" ]; then
+  "$BOX_CTL" stop >> "$UNINSTALL_LOG" 2>&1 || { log "built-in proxy stop failed"; restore_ok=0; }
+fi
 if [ -x "$CTL" ]; then
   "$CTL" proxy-disable >> "$UNINSTALL_LOG" 2>&1 || { log "proxy restore failed"; restore_ok=0; }
   "$CTL" stop >> "$UNINSTALL_LOG" 2>&1 || { log "service stop or DNS restore failed"; restore_ok=0; }
@@ -115,6 +118,9 @@ for key in pid bridge_pid appclean_pid; do
   pid_file="$DATA_DIR/$legacy.pid"
   [ -s "$pid_file" ] && terminate_pid "$(cat "$pid_file")" "$name"
 done
+if [ -s "$DATA_DIR/proxy/run/mihomo.pid" ]; then
+  terminate_pid "$(cat "$DATA_DIR/proxy/run/mihomo.pid")" mihomo
+fi
 
 # ==============================================================================
 # 步骤 4：卸载配套 Android App

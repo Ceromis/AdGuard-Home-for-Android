@@ -1,0 +1,434 @@
+# AdGuard Home for Android - Built-in Mihomo Configuration
+# Architecture & rule layout referenced from GitMetaio/Surfing.
+# Control plane uses a root-only Unix domain socket (zero TCP controller port occupied).
+mixed-port: 0
+redir-port: 0
+tproxy-port: 1536
+ipv6: true
+mode: rule
+allow-lan: false
+disable-keep-alive: true
+geodata-mode: false
+geo-auto-update: true
+geo-update-interval: 24
+updatetime: &Time 86400
+geox-url:
+  asn: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"
+unified-delay: true
+tcp-concurrent: true
+log-level: warning
+find-process-mode: always
+proxy_fp: &proxy_fp
+  client-fingerprint: chrome
+external-controller-unix: /data/adb/agh/proxy/run/mihomo.sock
+secret: ""
+
+# >>> AGH_PROXY_SUBS_BEGIN >>>
+p: &p
+  type: http
+  interval: *Time
+  health-check:
+    enable: true
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  proxy: 订阅更新
+  header:
+    User-Agent:
+      - "ClashMetaForAndroid/2.11.2.Meta"
+A: &A
+  proxies:
+    - 🌐 本机·本地直连
+All: &All
+  type: url-test
+  proxies:
+    - 🌐 本机·本地直连
+proxy-providers: {}
+# <<< AGH_PROXY_SUBS_END <<<
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+    TLS:
+      ports: [443, 5228, 8443]
+    QUIC:
+      ports: [443, 8443]
+  force-domain:
+    - "+.v2ex.com"
+  skip-domain:
+    - "+.io.mi.com"
+
+tun:
+  enable: false
+  device: agh_meta
+  stack: gvisor
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+  udp-timeout: 300
+  auto-route: true
+  auto-redirect: false
+  auto-detect-interface: true
+# >>> AGH_TUN_PACKAGES_BEGIN >>>
+# <<< AGH_TUN_PACKAGES_END <<<
+
+hosts:
+  services.googleapis.cn: services.googleapis.com
+
+dns:
+  enable: true
+  ipv6: true
+  listen: 0.0.0.0:1053
+  fake-ip-range: 198.18.0.0/16
+  fake-ip-range6: fdfe:dcba:9876::/64
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "+.lan"
+    - "+.local"
+    - "localhost.ptlogin2.qq.com"
+    - "RULE-SET:CN_域"
+    - "RULE-SET:Private_域"
+    - "RULE-SET:GoogleFCM_域"
+    - "RULE-SET:自定义规则"
+  proxy-server-nameserver:
+    - https://1.12.12.12:443/dns-query#🌐 本机·本地直连&h3=false
+    - https://120.53.53.53:443/dns-query#🌐 本机·本地直连&h3=false
+    - https://223.5.5.5:443/dns-query#🌐 本机·本地直连&h3=true
+    - https://223.6.6.6:443/dns-query#🌐 本机·本地直连&h3=true
+  nameserver-policy:
+    "RULE-SET:CN_域,Microsoft_域,Apple_域":
+      - https://1.12.12.12:443/dns-query#🌐 本机·本地直连&h3=false
+      - https://120.53.53.53:443/dns-query#🌐 本机·本地直连&h3=false
+      - https://223.5.5.5:443/dns-query#🌐 本机·本地直连&h3=true
+      - https://223.6.6.6:443/dns-query#🌐 本机·本地直连&h3=true
+  nameserver:
+    - https://8.8.8.8:443/dns-query#DNS连接&h3=true
+    - https://8.8.4.4:443/dns-query#DNS连接&h3=true
+    - https://1.1.1.1:443/dns-query#DNS连接&h3=false
+    - https://1.0.0.1:443/dns-query#DNS连接&h3=false
+  direct-nameserver:
+    - 1.12.12.12
+    - 223.6.6.6
+
+proxies:
+  - {name: 🌐 本机·本地直连, type: direct, udp: true}
+  - {name: ⛔️ 禁止·拒绝连接, type: reject}
+  - {name: 🌐 DNS_Hijack, type: dns}
+
+proxy_groups: &proxy_groups
+  type: select
+  proxies:
+    - 总模式
+    - ALL·延迟最低
+    - ALL·负载均衡
+    - ALL·故障转移
+    - ALL·中国台湾
+    - ALL·香港地区
+    - ALL·美国地区
+    - ALL·日本地区
+    - ALL·狮城地区
+    - ALL·其它地区
+    - ⛔️ 禁止·拒绝连接
+    - 🌐 本机·本地直连
+  <<: *A
+
+proxy-groups:
+  - name: 总模式
+    type: select
+    proxies:
+      - ALL·延迟最低
+      - 手动节点
+      - ALL·负载均衡
+      - ALL·故障转移
+      - ALL·日本地区
+      - ALL·中国台湾
+      - ALL·香港地区
+      - ALL·美国地区
+      - ALL·狮城地区
+      - ALL·其它地区
+      - 🌐 本机·本地直连
+  - name: 订阅更新
+    type: select
+    proxies:
+      - 🌐 本机·本地直连
+      - 总模式
+  - name: 小红书
+    <<: *proxy_groups
+  - name: 抖音
+    <<: *proxy_groups
+  - name: BiliBili
+    <<: *proxy_groups
+  - name: Steam
+    <<: *proxy_groups
+  - name: Apple
+    <<: *proxy_groups
+  - name: Microsoft
+    <<: *proxy_groups
+  - name: Telegram
+    <<: *proxy_groups
+  - name: Discord
+    <<: *proxy_groups
+  - name: Spotify
+    <<: *proxy_groups
+  - name: TikTok
+    <<: *proxy_groups
+  - name: YouTube
+    <<: *proxy_groups
+  - name: Netflix
+    <<: *proxy_groups
+  - name: Google
+    <<: *proxy_groups
+  - name: GoogleFCM
+    <<: *proxy_groups
+  - name: Facebook
+    <<: *proxy_groups
+  - name: OpenAI
+    <<: *proxy_groups
+  - name: GitHub
+    <<: *proxy_groups
+  - name: Twitter(X)
+    <<: *proxy_groups
+  - name: DNS连接
+    <<: *proxy_groups
+  - name: 漏网之鱼
+    <<: *proxy_groups
+  - name: 广告拦截
+    type: select
+    proxies:
+      - PASS
+      - REJECT-DROP
+      - ⛔️ 禁止·拒绝连接
+      - 🌐 DNS_Hijack
+  - name: WebRTC
+    type: select
+    proxies:
+      - ⛔️ 禁止·拒绝连接
+      - 🌐 DNS_Hijack
+      - REJECT-DROP
+      - PASS
+  - name: 手动节点
+    type: select
+    <<: *A
+  - name: ALL·延迟最低
+    type: url-test
+    <<: *A
+  - name: ALL·负载均衡
+    type: load-balance
+    strategy: round-robin
+    <<: *A
+  - name: ALL·故障转移
+    type: fallback
+    <<: *A
+  - name: ALL·日本地区
+    filter: "(?i)(日本|川日|东京|大阪|泉日|埼玉|沪日|深日|[^-]日|jp|japan)"
+    <<: *All
+  - name: ALL·中国台湾
+    filter: "(?i)(台|新北|彰化|tw|taiwan|taipei)"
+    <<: *All
+  - name: ALL·香港地区
+    filter: "(?i)(港|hk|hong ?kong)"
+    <<: *All
+  - name: ALL·美国地区
+    filter: "(?i)(美|波特兰|达拉斯|俄勒冈|凤凰城|费利蒙|硅谷|拉斯维加斯|洛杉矶|圣何塞|圣克拉拉|西雅图|芝加哥|us|united ?states)"
+    <<: *All
+  - name: ALL·狮城地区
+    filter: "(?i)(新加坡|坡|狮城|sg|singapore)"
+    <<: *All
+  - name: ALL·其它地区
+    filter: ".*"
+    exclude-filter: "(?i)(港|hk|hong ?kong|日本|川日|东京|大阪|泉日|埼玉|沪日|深日|[^-]日|jp|japan|美|波特兰|达拉斯|俄勒冈|凤凰城|费利蒙|硅谷|拉斯维加斯|洛杉矶|圣何塞|圣克拉拉|西雅图|芝加哥|us|united ?states|台|新北|彰化|tw|taiwan|taipei|新加坡|坡|狮城|sg|singapore|灾|网易|netease|套餐|重置|剩余|到期|订阅|群|账户|流量|有效期|时间|官网|拒绝|dns|ch|网址|售|防失)"
+    <<: *All
+  - name: 特殊地址
+    type: select
+    url: https://www.baidu.com/favicon.ico
+    interval: *Time
+    proxies:
+      - 🌐 本机·本地直连
+      - ⛔️ 禁止·拒绝连接
+
+rule-anchor:
+  Local: &Local
+    {type: file, behavior: classical, format: text}
+  Classical: &Classical
+    {type: http, behavior: classical, format: text, interval: *Time}
+  IPCIDR: &IPCIDR
+    {type: http, behavior: ipcidr, format: mrs, interval: *Time}
+  Domain: &Domain
+    {type: http, behavior: domain, format: mrs, interval: *Time}
+
+rule-providers:
+  自定义规则:
+    <<: *Local
+    path: ./etc/custom_rules.list
+  WebRTC_端/域:
+    <<: *Classical
+    path: ./rules/WebRTC.list
+    url: "https://cdn.jsdelivr.net/gh/GitMetaio/Surfing@main/box_bll/clash/rules/WebRTC.list"
+  CN_IP:
+    <<: *IPCIDR
+    path: ./rules/CN_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/cn.mrs"
+  CN_域:
+    <<: *Domain
+    path: ./rules/CN_domain.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs"
+  No-ads-all_域:
+    <<: *Domain
+    path: ./rules/No-ads-all.mrs
+    url: "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash.mrs"
+  XiaoHongShu_域:
+    <<: *Domain
+    path: ./rules/XiaoHongShu.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/xiaohongshu.mrs"
+  DouYin_域:
+    <<: *Domain
+    path: ./rules/DouYin.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/douyin.mrs"
+  BiliBili_域:
+    <<: *Domain
+    path: ./rules/BiliBili.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/bilibili.mrs"
+  BiliBili_IP:
+    <<: *IPCIDR
+    path: ./rules/BiliBili_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/bilibili.mrs"
+  Steam_域:
+    <<: *Domain
+    path: ./rules/Steam.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/steam.mrs"
+  TikTok_域:
+    <<: *Domain
+    path: ./rules/TikTok.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/tiktok.mrs"
+  Spotify_域:
+    <<: *Domain
+    path: ./rules/Spotify.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/spotify.mrs"
+  Facebook_域:
+    <<: *Domain
+    path: ./rules/Facebook.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/facebook.mrs"
+  Facebook_IP:
+    <<: *IPCIDR
+    path: ./rules/Facebook_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/facebook.mrs"
+  Telegram_域:
+    <<: *Domain
+    path: ./rules/Telegram.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs"
+  Telegram_IP:
+    <<: *IPCIDR
+    path: ./rules/Telegram_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/telegram.mrs"
+  YouTube_域:
+    <<: *Domain
+    path: ./rules/YouTube.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/youtube.mrs"
+  Google_域:
+    <<: *Domain
+    path: ./rules/Google.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs"
+  Google_IP:
+    <<: *IPCIDR
+    path: ./rules/Google_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/google.mrs"
+  GoogleFCM_域:
+    <<: *Domain
+    path: ./rules/GoogleFCM.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/googlefcm.mrs"
+  Microsoft_域:
+    <<: *Domain
+    path: ./rules/Microsoft.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/microsoft.mrs"
+  Apple_域:
+    <<: *Domain
+    path: ./rules/Apple.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple.mrs"
+  Apple_IP:
+    <<: *IPCIDR
+    path: ./rules/Apple_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/apple.mrs"
+  OpenAI_域:
+    <<: *Domain
+    path: ./rules/OpenAI.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/openai.mrs"
+  Netflix_域:
+    <<: *Domain
+    path: ./rules/Netflix.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/netflix.mrs"
+  Netflix_IP:
+    <<: *IPCIDR
+    path: ./rules/Netflix_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/netflix.mrs"
+  Discord_域:
+    <<: *Domain
+    path: ./rules/Discord.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/discord.mrs"
+  GitHub_域:
+    <<: *Domain
+    path: ./rules/GitHub.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/github.mrs"
+  Twitter_域:
+    <<: *Domain
+    path: ./rules/Twitter.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/twitter.mrs"
+  Twitter_IP:
+    <<: *IPCIDR
+    path: ./rules/Twitter_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/twitter.mrs"
+  Private_域:
+    <<: *Domain
+    path: ./rules/Private.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs"
+  Private_IP:
+    <<: *IPCIDR
+    path: ./rules/Private_IP.mrs
+    url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo-lite/geoip/private.mrs"
+
+rules:
+  - DST-PORT,53,🌐 DNS_Hijack
+  - DST-PORT,853,DNS连接
+  - RULE-SET,自定义规则,特殊地址
+  - RULE-SET,WebRTC_端/域,WebRTC
+  - RULE-SET,GoogleFCM_域,GoogleFCM
+  - RULE-SET,YouTube_域,YouTube
+  - RULE-SET,Google_域,Google
+  - RULE-SET,Google_IP,Google,no-resolve
+  - RULE-SET,No-ads-all_域,广告拦截
+  - PROCESS-NAME,com.ss.android.ugc.aweme,抖音
+  - RULE-SET,DouYin_域,抖音
+  - PROCESS-NAME,com.xingin.xhs,小红书
+  - RULE-SET,XiaoHongShu_域,小红书
+  - PROCESS-NAME,tv.danmaku.bili,BiliBili
+  - RULE-SET,BiliBili_域,BiliBili
+  - RULE-SET,BiliBili_IP,BiliBili,no-resolve
+  - RULE-SET,Steam_域,Steam
+  - RULE-SET,GitHub_域,GitHub
+  - RULE-SET,Discord_域,Discord
+  - RULE-SET,TikTok_域,TikTok
+  - RULE-SET,Twitter_域,Twitter(X)
+  - RULE-SET,Twitter_IP,Twitter(X),no-resolve
+  - RULE-SET,Netflix_域,Netflix
+  - RULE-SET,Netflix_IP,Netflix,no-resolve
+  - RULE-SET,Spotify_域,Spotify
+  - RULE-SET,Facebook_域,Facebook
+  - RULE-SET,Facebook_IP,Facebook,no-resolve
+  - RULE-SET,OpenAI_域,OpenAI
+  - RULE-SET,Apple_域,Apple
+  - RULE-SET,Apple_IP,Apple,no-resolve
+  - RULE-SET,Microsoft_域,Microsoft
+  - RULE-SET,Telegram_域,Telegram
+  - RULE-SET,Telegram_IP,Telegram,no-resolve
+  - RULE-SET,Private_域,🌐 本机·本地直连
+  - RULE-SET,Private_IP,🌐 本机·本地直连,no-resolve
+  - RULE-SET,CN_域,🌐 本机·本地直连
+  - RULE-SET,CN_IP,🌐 本机·本地直连
+  - MATCH,漏网之鱼

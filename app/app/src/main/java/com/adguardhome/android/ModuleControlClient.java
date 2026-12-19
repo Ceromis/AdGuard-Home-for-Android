@@ -32,7 +32,10 @@ public final class ModuleControlClient {
         if (!isAllowedAction(action)) throw new IllegalArgumentException("Unsupported control action");
         boolean requiresArgument = "apps-add".equals(action) || "apps-remove".equals(action) || "proxy-path-add".equals(action) || "proxy-path-delete".equals(action)
                 || "proxy-subscription-set".equals(action) || "proxy-subscription-apply".equals(action)
-                || "port-set".equals(action);
+                || "port-set".equals(action)
+                || "box-config-set".equals(action) || "box-subs-set".equals(action)
+                || "box-apps-set".equals(action) || "box-rules-set".equals(action)
+                || "box-api".equals(action);
         if (requiresArgument != (argument != null && !argument.isEmpty())) {
             throw new IllegalArgumentException("Invalid control action argument");
         }
@@ -58,9 +61,22 @@ public final class ModuleControlClient {
         return lastAuthFailure;
     }
 
+    private Socket connectBridge() throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            Socket s = new Socket(java.net.Proxy.NO_PROXY);
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", PORT), 2000);
+                return s;
+            } catch (IOException e) {
+                s.close();
+                if (attempt == 1) throw new IOException("本机控制桥 3001 无法连接，请检查模块运行状态", e);
+                android.os.SystemClock.sleep(200);
+            }
+        }
+    }
+
     private Result executeWithToken(String action, String argument, String token) throws IOException {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress("127.0.0.1", PORT), 800);
+        try (Socket socket = connectBridge()) {
             socket.setSoTimeout(180000);
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
             writer.write(PROTOCOL);
@@ -77,7 +93,10 @@ public final class ModuleControlClient {
 
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
             String header = reader.readLine();
-            if (header == null || !header.startsWith(PROTOCOL + " ")) {
+            if (header == null) {
+                throw new IOException("控制桥连接已中断，请刷新查看实际运行状态");
+            }
+            if (!header.startsWith(PROTOCOL + " ")) {
                 throw new IOException("模块控制桥返回了无效响应");
             }
             int code;
@@ -130,7 +149,7 @@ public final class ModuleControlClient {
         return "apps-add".equals(action) || "apps-remove".equals(action) || "apps-get".equals(action) || "apps-profiles".equals(action)
                 || "start".equals(action) || "stop".equals(action) || "restart".equals(action)
                 || "status".equals(action) || "rules".equals(action) || "recover".equals(action)
-                || "filter-seed".equals(action) || "factory-rules".equals(action)
+                || "filter-seed".equals(action)
                 || "proxy-enable".equals(action) || "proxy-disable".equals(action)
                 || "proxy-status".equals(action) || "proxy-sync".equals(action)
                 || "proxy-paths".equals(action) || "proxy-path-add".equals(action)
@@ -138,7 +157,16 @@ public final class ModuleControlClient {
                 || "proxy-subscription-set".equals(action) || "proxy-subscription-apply".equals(action)
                 || "proxy-subscription-delete".equals(action)
                 || "supervisor-start".equals(action) || "diagnose".equals(action) || "logs-clean".equals(action) || "logs-export".equals(action)
-                || "port-set".equals(action) || "port-get".equals(action);
+                || "port-set".equals(action) || "port-get".equals(action)
+                || "box-start".equals(action) || "box-stop".equals(action)
+                || "box-restart".equals(action) || "box-reload".equals(action)
+                || "plugin-status".equals(action) || "plugin-install".equals(action) || "plugin-remove".equals(action) || "box-status".equals(action) || "box-config-get".equals(action)
+                || "box-config-set".equals(action) || "box-subs-get".equals(action)
+                || "box-subs-set".equals(action) || "box-apps-get".equals(action)
+                || "box-apps-set".equals(action) || "box-rules-get".equals(action)
+                || "box-rules-set".equals(action) || "box-logs".equals(action)
+                || "box-check".equals(action) || "box-reset-config".equals(action)
+                || "box-api".equals(action);
     }
 
     public static final class Result {

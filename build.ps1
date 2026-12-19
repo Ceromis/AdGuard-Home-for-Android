@@ -76,6 +76,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "Native control bridge build failed with exit code $LASTEXITCODE."
 }
 
+& $clang -Oz -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -s -o (Join-Path $projectRoot 'module/system/bin/aghuid') (Join-Path $projectRoot 'native/aghuid.c')
+if ($LASTEXITCODE -ne 0) { throw 'DNS UID helper build failed' }
+
+& $clang -Oz -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -s -o (Join-Path $projectRoot 'module/system/bin/aghrun') (Join-Path $projectRoot 'native/aghrun.c')
+if ($LASTEXITCODE -ne 0) { throw 'Proxy launcher helper build failed' }
+
 # Inject the same token into the companion Android app.  The generated file is
 # .gitignored so each build produces a unique APK.
 $constantsTemplate = Join-Path $appRoot 'app\src\main\java\com\adguardhome\android\BuildConstants.java.template'
@@ -159,7 +165,10 @@ Copy-Item $appApk $distApk -Force
 $propPatch = Join-Path $dist 'module.prop'
 Copy-Item (Join-Path $module 'module.prop') $propPatch -Force
 
-$zipPath = Join-Path $dist 'AdGuardHome-Android-v1.2.9.zip'
+$modVersion = (Get-Content -LiteralPath (Join-Path $module 'module.prop') -Encoding UTF8 |
+    Where-Object { $_ -match '^version=' } | Select-Object -First 1) -replace '^version=', ''
+if (-not $modVersion) { $modVersion = '1.2.10-beta4' }
+$zipPath = Join-Path $dist ("AdGuardHome-Android-v$modVersion.zip")
 & python $pyScriptPath $module $zipPath $distApk $propPatch
 if ($LASTEXITCODE -ne 0) { throw 'Module ZIP build failed.' }
 Remove-Item -LiteralPath $propPatch -Force -ErrorAction SilentlyContinue

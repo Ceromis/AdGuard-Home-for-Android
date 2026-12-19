@@ -1,6 +1,24 @@
 #!/system/bin/sh
 # Sourced by aghctl under the existing control lock. No extra polling or daemon.
-APP_LIST=$DATA_DIR/dns-apps.list
+APP_LIST=$DATA_DIR/work/dns-apps.list
+
+# Called only under the control lock. Never resurrect a cleared selection.
+app_migrate_list() {
+  local old=$DATA_DIR/dns-apps.list
+  [ -f "$old" ] && [ ! -L "$old" ] || return 0
+  if [ -e "$APP_LIST" ]; then
+    if [ -f "$APP_LIST" ] && cmp -s "$old" "$APP_LIST"; then
+      rm -f "$old"
+    elif [ ! -e "$APP_LIST.legacy" ]; then
+      mv "$old" "$APP_LIST.legacy"
+    fi
+    return 0
+  fi
+  if ! (mkdir -p "$DATA_DIR/work" && chmod 600 "$old" && mv "$old" "$APP_LIST"); then
+    APP_LIST=$old
+    log "allowlist migration deferred; using previous path"
+  fi
+}
 APP_MARK=$DATA_DIR/work/dns-apps.active
 APP_CHECK=$DATA_DIR/work/dns-apps.checked
 
@@ -24,12 +42,152 @@ app_profiles() {
   return 0
 }
 
+# Read the actual ordered IPv4 rules, not just the saved selection.
+# Android DNSResolver can own the socket file as root while retaining the
+# requesting app's socket UID. Keep the ordinary owner rules for direct DNS.
+APP_RELAY=$DATA_DIR/work/dns-relay
+app_nat() { "$IPTABLES" -w 2 -t nat "$@"; }
+
+app_relay_alive() {
+  local file pid port server
+  for file in allow filter; do
+    [ -s "$APP_RELAY.$file.pid" ] || return 1
+    pid=$(cat "$APP_RELAY.$file.pid")
+    agh_pid_matches "$pid" aghuid || return 1
+  done
+  read -r server < "$APP_RELAY.server" || return 1
+  read -r port < "$APP_RELAY.allow.port" || return 1
+  case "$server" in ''|*[!0-9.]*) return 1 ;; esac
+  case "$port" in ''|*[!0-9]*) return 1 ;; esac
+  {
+    app_nat -C AGH_DNS -p udp -j AGH_UID &&
+    app_nat -C AGH_UID -p udp -d "$server" --sport "$port" -m owner --uid-owner 0 -j ACCEPT &&
+    app_nat -C AGH_UID -p udp -m owner --uid-owner 0 -j REDIRECT --to-ports 35436 &&
+    app_nat -C OUTPUT -p udp -d 127.0.0.1 --dport 35434 -j REDIRECT --to-ports 5353
+  } >/dev/null 2>&1
+}
+
+app_relay_stop() {
+  local file pid pin
+  while app_nat -D AGH_DNS -p udp -j AGH_UID 2>/dev/null; do :; done
+  app_nat -F AGH_UID 2>/dev/null || :
+  app_nat -X AGH_UID 2>/dev/null || :
+  while app_nat -D OUTPUT -p udp -d 127.0.0.1 --dport 35434 -j REDIRECT --to-ports 5353 2>/dev/null; do :; done
+  for file in allow filter; do
+    if [ -s "$APP_RELAY.$file.pid" ]; then
+      pid=$(cat "$APP_RELAY.$file.pid")
+      if agh_pid_matches "$pid" aghuid; then kill "$pid" 2>/dev/null || :; fi
+    fi
+    rm -f "$APP_RELAY.$file.pid" "$APP_RELAY.$file.port"
+  done
+  for pin in /sys/fs/bpf/agh_dns_uid_[0-9]*; do
+    [ ! -e "$pin" ] || rm -f "$pin"
+  done
+  rm -f "$APP_RELAY.mode" "$APP_RELAY.server" "$APP_RELAY.failed"
+}
+
+app_relay_install() {
+  local bin=$MODDIR/system/bin/aghuid server=$1 ids=$2 port uid pin tries=0
+  [ -x "$bin" ] || return 1
+  app_nat -N AGH_UID || return 1
+  for uid in $ids; do
+    pin=/sys/fs/bpf/agh_dns_uid_$uid
+    "$bin" "$uid" "$pin" || return 1
+    app_nat -A AGH_UID -p udp -m bpf --object-pinned "$pin" -j REDIRECT --to-ports 35434 || return 1
+  done
+  "$bin" relay "$server" 8>&- 9>&- </dev/null > "$APP_RELAY.allow.port" 2>>"$LOG_FILE" &
+  echo "$!" > "$APP_RELAY.allow.pid"
+  "$bin" relay 127.0.0.1 8>&- 9>&- </dev/null > "$APP_RELAY.filter.port" 2>>"$LOG_FILE" &
+  echo "$!" > "$APP_RELAY.filter.pid"
+  while [ ! -s "$APP_RELAY.allow.port" ] || [ ! -s "$APP_RELAY.filter.port" ]; do
+    tries=$((tries+1))
+    [ "$tries" -le 20 ] || return 1
+    sleep 0.05
+  done
+  port=$(cat "$APP_RELAY.allow.port")
+  case "$port" in ''|*[!0-9]*) return 1 ;; esac
+  app_nat -I AGH_UID 1 -p udp -d "$server" --sport "$port" -m owner --uid-owner 0 -j ACCEPT || return 1
+  app_nat -A AGH_UID -p udp -m owner --uid-owner 0 -j REDIRECT --to-ports 35436 || return 1
+  app_nat -I OUTPUT 1 -p udp -d 127.0.0.1 --dport 35434 -j REDIRECT --to-ports 5353 || return 1
+  app_nat -I AGH_DNS 1 -p udp -j AGH_UID || return 1
+  echo "$server" > "$APP_RELAY.server" || return 1
+  app_relay_alive || return 1
+  echo socket > "$APP_RELAY.mode"
+}
+
+app_relay_start() {
+  app_relay_stop
+  if ! app_relay_install "$1" "$2" >>"$LOG_FILE" 2>&1; then
+    app_relay_stop
+    boot_seconds > "$APP_RELAY.failed" || :
+    echo direct > "$APP_RELAY.mode"
+    log "socket UID unavailable; only direct per-app DNS can be verified"
+  fi
+}
+
+app_relay_hits() {
+  app_nat -S AGH_UID -v 2>/dev/null | awk '
+    /--object-pinned/ && /--to-ports 35434/ {
+      uid=""; packets=""
+      for(i=1;i<NF;i++) {
+        if($i=="--object-pinned"){uid=$(i+1);sub(/^.*agh_dns_uid_/,"",uid)}
+        if($i=="-c") packets=$(i+1)
+      }
+      if(uid ~ /^[0-9]+$/ && packets ~ /^[0-9]+$/) print "hits",uid,packets
+    }'
+}
+
+# Piggyback on periodic sync. No timer or process while the list is empty.
+app_retry_due() {
+  local last now
+  [ "$(cat "$APP_RELAY.mode" 2>/dev/null)" = direct ] || return 1
+  now=$(boot_seconds) || return 1
+  read -r last < "$APP_RELAY.failed" || return 0
+  case "$last" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$now" -lt "$last" ] || [ "$((now-last))" -ge 300 ]
+}
+
+app_relay_ready() {
+  [ -s "$APP_RELAY.mode" ] || return 1
+  [ "$(cat "$APP_RELAY.mode")" = direct ] && return 0
+  app_relay_alive && app_rules_match "$(app_relay_hits)"
+}
+
+app_hits() {
+  local rules
+  rules=$("$IPTABLES" -w 2 -t nat -S AGH_DNS -v 2>/dev/null) || return 1
+  printf '%s\n' "$rules" | awk '
+    /-j REDIRECT/ {exit}
+    /-j RETURN/ && /--uid-owner/ && /! -d 127\.0\.0\.0\/8/ {
+      uid=""; packets=""
+      for (i=1;i<NF;i++) {
+        if ($i=="--uid-owner") uid=$(i+1)
+        if ($i=="-c") packets=$(i+1)
+      }
+      if (uid ~ /^[0-9]+$/ && packets ~ /^[0-9]+$/) print "hits",uid,packets
+    }'
+}
+
+app_rules_match() {
+  printf '%s\n' "$1" | awk -F'[: ]' '
+    NR==FNR {expected[$1]=1; next}
+    $1=="hits" {if (!($2 in expected)) bad=1; delete expected[$2]}
+    END {for (id in expected) bad=1; exit (bad+0)}' "$APP_LIST" -
+}
+
 app_status() {
+  local hits=""
   if ! is_running; then echo stopped
   elif [ ! -s "$APP_LIST" ]; then echo empty
-  elif [ -s "$APP_MARK" ]; then echo active
+  elif [ -s "$APP_MARK" ]; then
+    if ! hits=$(app_hits); then echo unknown
+    elif app_rules_match "$hits" && dns_redirect_complete && app_relay_ready; then
+      if [ "$(cat "$APP_RELAY.mode")" = direct ]; then echo direct
+      else echo active; app_relay_hits; fi
+    else echo stale; fi
   else echo paused; fi
   [ ! -s "$APP_LIST" ] || cat "$APP_LIST"
+  [ -z "$hits" ] || printf '%s\n' "$hits"
 }
 
 # Only install rules for identities confirmed by Android's package manager.
@@ -111,13 +269,14 @@ app_chains() {
 
 app_clear() {
   [ -f "$APP_MARK" ] || return 0
+  app_relay_stop
   app_chains "" || return 1
   state_set resolver_active 0 || return 1
   rm -f "$APP_MARK"
 }
 
 app_route() {
-  local snapshot=$1 netid=$2 servers="" server ids signature proto
+  local snapshot=$1 netid=$2 servers="" server ids signature proto hits
   [ -s "$APP_LIST" ] || return 1
   app_validate && [ -s "$APP_LIST" ] || return 1
   # A proxy can lose the original identity. Don't exempt the proxy UID by default.
@@ -138,6 +297,15 @@ app_route() {
   [ -n "$ids" ] || return 1
   signature="$netid|$servers|$ids"
   if [ -s "$APP_MARK" ] && [ "$(cat "$APP_MARK")" = "$signature" ] && [ "$(state_active)" = 1 ]; then
+    hits=$(app_hits) || return 1
+    if ! app_rules_match "$hits" || ! app_relay_ready; then
+      log "rebuilding missing per-app DNS rules"
+      app_chains "$ids" || return 1
+      app_relay_start "$(echo "$servers" | awk '{print $1}')" "$ids"
+      hits=$(app_hits) && app_rules_match "$hits" || return 1
+    elif app_retry_due; then
+      app_relay_start "$(echo "$servers" | awk '{print $1}')" "$ids"
+    fi
     return 0
   fi
   if resolver_state_exists && [ "$(state_network_id)" != "$netid" ]; then
@@ -145,7 +313,9 @@ app_route() {
   fi
   resolver_snapshot "$snapshot" "$netid" && resolver_mark_active || return 1
   : > "$APP_MARK" || return 1
-  app_chains "$ids" && resolver_call "$netid" $servers || return 1
+  app_chains "$ids" || return 1
+  app_relay_start "$(echo "$servers" | awk '{print $1}')" "$ids"
+  resolver_call "$netid" $servers || return 1
   echo "$signature" > "$APP_MARK" || return 1
   iptables_fallback_clear
   log "per-app DNS routing enabled for network $netid"

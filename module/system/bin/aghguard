@@ -1,0 +1,73 @@
+#!/system/bin/sh
+# Shared by the hot-install adapter and the validated 1.0.0 controller.
+# Config parsing opens cache.db even with -t. Only expose the resource paths.
+agh_validate_profile() (
+  umask 077
+  bin=$1 work=$2
+  shift 2
+  [ "$#" -ne 0 ] || set -- -f "$work/config.yaml"
+  sandbox=$(mktemp -d "$work/.validate.XXXXXX") || exit 1
+  trap 'rm -rf "$sandbox"' EXIT
+  for file in rules proxies etc ASN.mmdb Country.mmdb GeoIP.dat GeoSite.dat; do
+    [ -e "$work/$file" ] || continue
+    ln -s "$work/$file" "$sandbox/$file" || exit 1
+  done
+  "$bin" -t -d "$sandbox" "$@"
+)
+
+# Match the executable AND the exact invocation. Do not adopt a validator
+# or another app's Mihomo, even when a PID was recycled.
+agh_owns_core() {
+  case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+  [ "/proc/$1/exe" -ef "$MIHOMO_BIN" ] || return 1
+  tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null |
+    awk -v dir="$PROXY_DIR" 'NR==2 && $0=="-d" {d=1} NR==3 && $0==dir {ok=1} END {exit !(d && ok && NR==3)}'
+}
+
+mihomo_pid() {
+  local p
+  p=$(cat "$PID_FILE" 2>/dev/null)
+  if agh_owns_core "$p"; then echo "$p"; return 0; fi
+  # Recover a lost PID file without opening a second copy of the database.
+  for p in $(pidof mihomo 2>/dev/null); do
+    if agh_owns_core "$p"; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+stop_mihomo() {
+  local p waited=0
+  if p=$(mihomo_pid); then
+    kill "$p" 2>/dev/null || :
+    while agh_owns_core "$p" && [ "$waited" -lt 40 ]; do
+      portable_sleep 0.1
+      waited=$((waited+1))
+    done
+    if agh_owns_core "$p"; then
+      kill -9 "$p" 2>/dev/null || :
+      while agh_owns_core "$p" && [ "$waited" -lt 60 ]; do
+        portable_sleep 0.1
+        waited=$((waited+1))
+      done
+    fi
+  fi
+  if is_mihomo_running; then
+    log "proxy still exiting; restart cancelled"
+    return 1
+  fi
+  rm -f "$PID_FILE" "$UNIX_SOCK"
+  log "mihomo stopped"
+}
+
+# Capability checks must never divert real traffic to a test port.
+check_tproxy_support() {
+  local tool=$1 chain=AGH_TEST_$$ rc=1
+  "$tool" -w 2 -t mangle -N "$chain" 2>/dev/null || return 1
+  "$tool" -w 2 -t mangle -A "$chain" -p tcp -j TPROXY --on-port 1234 --tproxy-mark 1 2>/dev/null && rc=0
+  "$tool" -w 2 -t mangle -F "$chain" 2>/dev/null
+  "$tool" -w 2 -t mangle -X "$chain" 2>/dev/null
+  return "$rc"
+}

@@ -45,6 +45,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -125,12 +126,17 @@ private enum class FilterList(val label: String, val key: String, val whitelist:
 
 private data class FilterEntry(val name: String, val url: String, val rules: Int, val enabled: Boolean, val id: Long = 0)
 private data class EditableRule(val id: Long, val value: String)
-private object RulePreloadCache { var values: List<String>? = null }
 private const val FILTER_SNAPSHOT_PREFS = "filter_subscription_snapshot"
+private const val CEROMIS_RULES = "https://raw.githubusercontent.com/Ceromis/AdGuard-Home-for-Android/main/rules"
 private val DEFAULT_FILTERS = listOf(
-    FilterEntry("GOODBYEADS", "https://raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt", 0, true),
+    FilterEntry("GOODBYEADS", "https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt", 0, true),
     FilterEntry("AdGuard DNS Filter", "https://filters.adtidy.org/android/filters/15_optimized.txt", 0, true),
     FilterEntry("Malicious URL Blocklist (URLHaus)", "https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt", 0, true),
+    FilterEntry("Ceromis 拦截", "$CEROMIS_RULES/block.txt", 0, true, 1797552001L),
+)
+private val DEFAULT_ALLOW_FILTERS = listOf(
+    FilterEntry("GOODBYEADS", "https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt", 0, true, 1721861844L),
+    FilterEntry("Ceromis 放行", "$CEROMIS_RULES/allow.txt", 0, true, 1797552002L),
 )
 private data class Dashboard(val running: Boolean, val protection: Boolean, val total: Long, val blocked: Long, val pauseUntil: Long = 0L) {
     val rate: Double get() = if (total == 0L) 0.0 else blocked * 100.0 / total
@@ -174,9 +180,10 @@ private fun requireControlSuccess(result: ModuleControlClient.Result): ModuleCon
 
 private enum class MainPage(val label: String, val icon: ImageVector) {
     HOME("概览", Icons.Rounded.Home), LOG("查询", Icons.Rounded.ListAlt),
-    FILTERS("过滤", Icons.Rounded.FilterAlt), SETTINGS("设置", Icons.Rounded.Settings)
+    FILTERS("过滤", Icons.Rounded.FilterAlt), PROXY("代理", Icons.Rounded.NearMe),
+    SETTINGS("设置", Icons.Rounded.Settings)
 }
-private enum class SubPage { NONE, PROXY, THEME, DNS, RULES, ABOUT, LIVE_ISLAND, AI }
+private enum class SubPage { NONE, PLUGINS, PROXY, THEME, DNS, RULES, ABOUT, LIVE_ISLAND, AI }
 private enum class ConfirmKind { UPDATE_FILTERS, CLEAR_CACHE, CLEAR_LOGS, RESTART, RECOVER }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -231,7 +238,31 @@ fun AdGuardManager() {
             predictiveCommit = false
         }
     }
-    val pager = rememberPagerState(pageCount = { MainPage.entries.size })
+    var pluginStates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var pluginRefresh by remember { mutableIntStateOf(0) }
+    var pluginReady by remember { mutableStateOf(false) }
+    val pages by remember { derivedStateOf {
+        MainPage.entries.filter { it != MainPage.PROXY || pluginReady }
+    } }
+    val pager = rememberPagerState(pageCount = { pages.size })
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { pluginRefresh++ }
+    LaunchedEffect(pluginRefresh) {
+        pluginStates = withContext(Dispatchers.IO) {
+            val client = ModuleControlClient()
+            pluginCatalog.associate { entry ->
+                entry.id to runCatching {
+                    requireControlSuccess(client.execute(entry.statusAction)).output.trim()
+                }.getOrDefault("offline")
+            }
+        }
+        val result = pluginStates["tun"]?.takeUnless { it == "offline" }
+        if (result != null && pluginReady != (result == "ready")) {
+            val previous = pages.getOrNull(pager.currentPage)
+            pluginReady = result == "ready"
+            if (previous == MainPage.SETTINGS || previous == MainPage.PROXY)
+                pager.requestScrollToPage(pages.lastIndex)
+        }
+    }
     val scope = rememberCoroutineScope()
     val primaryPageDepth by animateFloatAsState(
         targetValue = if (subPage == SubPage.NONE) 0f else 1f,
@@ -239,22 +270,26 @@ fun AdGuardManager() {
         label = "primary page depth",
     )
     val page by remember(pager, theme.style, theme.floatingBar) {
-        derivedStateOf { MainPage.entries[if (theme.style == UiStyle.MIUIX && theme.floatingBar) pager.targetPage else pager.currentPage] }
+        derivedStateOf { pages.getOrElse(if (theme.style == UiStyle.MIUIX && theme.floatingBar) pager.targetPage else pager.currentPage) { MainPage.SETTINGS } }
     }
     val touchingBar = remember { mutableStateOf(false) }
-    // Warm adjacent pages in small steps after the first frame. Keep their lists
-    // composed so a return trip does not rebuild them in the middle of a swipe.
-    var retained by remember { mutableIntStateOf(0) }
-    LaunchedEffect(pager) {
-        while (retained < MainPage.entries.lastIndex) {
-            delay(260)
-            if (!touchingBar.value && !pager.isScrollInProgress && subPage == SubPage.NONE) retained++
+    var resumed by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        resumed = true
+        onPauseOrDispose { resumed = false }
+    }
+    // Keep visited pages and their in-flight actions. Only warm the next page at launch.
+    var warmNeighbor by remember { mutableStateOf(false) }
+    LaunchedEffect(resumed) {
+        if (resumed && !warmNeighbor) {
+            delay(400)
+            warmNeighbor = true
         }
     }
     val bottomBar = @Composable {
-        ManagerBottomBar(page, { target -> scope.launch {
-            val distance = abs(pager.currentPage - target.ordinal)
-            pager.animateScrollToPage(target.ordinal, animationSpec = tween(
+        ManagerBottomBar(pages, page, { target -> scope.launch {
+            val distance = abs(pager.currentPage - pages.indexOf(target).coerceAtLeast(0))
+            pager.animateScrollToPage(pages.indexOf(target).coerceAtLeast(0), animationSpec = tween(
                 durationMillis = 330 + 45 * distance.coerceAtMost(2),
                 easing = androidx.compose.animation.core.CubicBezierEasing(.22f, .72f, .18f, 1f)))
         } }, theme, backdrop, touchingBar)
@@ -268,8 +303,19 @@ fun AdGuardManager() {
                 top = padding.calculateTopPadding(),
                 end = padding.calculateEndPadding(androidx.compose.ui.unit.LayoutDirection.Ltr),
             ),
-            beyondViewportPageCount = retained,
+            beyondViewportPageCount = pages.lastIndex,
+            key = { pages[it].name },
         ) { index ->
+            var loaded by remember { mutableStateOf(false) }
+            val nearby by remember(pager, index) { derivedStateOf {
+                index == pager.currentPage || index == pager.targetPage ||
+                    (warmNeighbor && abs(index - pager.currentPage) == 1)
+            } }
+            if (!loaded && !nearby) {
+                Spacer(Modifier.fillMaxSize())
+                return@HorizontalPager
+            }
+            if (!loaded) androidx.compose.runtime.SideEffect { loaded = true }
             val animatePager = LocalThemeSettings.current.value.style == UiStyle.MIUIX
             Box(Modifier.fillMaxSize().graphicsLayer {
                 if (animatePager) {
@@ -280,12 +326,14 @@ fun AdGuardManager() {
                     alpha = 1f - distance * .22f
                 }
             }) {
-                when (MainPage.entries[index]) {
-                    MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage(pager.settledPage == index) }
+                when (pages[index]) {
+                    MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage(resumed && pager.settledPage == index) }
                     MainPage.LOG -> ManagerPageScaffold("查询") { QueryLogPage(pager.settledPage == index) }
                     MainPage.FILTERS -> ManagerPageScaffold("过滤") { FiltersPage(pager.settledPage == index) }
+                    MainPage.PROXY -> ManagerPageScaffold("代理") { ProxyTabPage(resumed && pager.settledPage == index) }
                     MainPage.SETTINGS -> ManagerPageScaffold("设置") {
                         SettingsPage(
+                            { subPage = SubPage.PLUGINS },
                             { subPage = SubPage.PROXY },
                             { subPage = SubPage.THEME },
                             { subPage = SubPage.DNS },
@@ -334,9 +382,9 @@ fun AdGuardManager() {
                     .background(MaterialTheme.colorScheme.background)
             ) {
             ThemeBackground()
-            val title = when (renderedSubPage) { SubPage.PROXY -> "订阅兼容"; SubPage.THEME -> "主题设置"; SubPage.DNS -> "系统 DNS"; SubPage.RULES -> "自定义规则"; SubPage.ABOUT -> "关于"; SubPage.LIVE_ISLAND -> "灵动岛"; SubPage.AI -> "AI 引擎"; else -> "" }
+            val title = when (renderedSubPage) { SubPage.PLUGINS -> "插件市场"; SubPage.PROXY -> "订阅兼容"; SubPage.THEME -> "主题设置"; SubPage.DNS -> "系统 DNS"; SubPage.RULES -> "自定义规则"; SubPage.ABOUT -> "关于"; SubPage.LIVE_ISLAND -> "灵动岛"; SubPage.AI -> "AI 引擎"; else -> "" }
             ManagerPageScaffold(title, { subPage = SubPage.NONE }) {
-                when (renderedSubPage) { SubPage.PROXY -> ProxySubscriptions(); SubPage.THEME -> ThemePage(); SubPage.DNS -> DnsPage(); SubPage.RULES -> CustomRulesPage(); SubPage.ABOUT -> AboutPage(if (extensionsEnabled) null else ::activateExtensions); SubPage.LIVE_ISLAND -> LiveIslandSettingsPage(); SubPage.AI -> AiPage(); else -> Unit }
+                when (renderedSubPage) { SubPage.PLUGINS -> PluginsPage(pluginStates) { pluginRefresh++ }; SubPage.PROXY -> ProxySubscriptions(); SubPage.THEME -> ThemePage(); SubPage.DNS -> DnsPage(); SubPage.RULES -> CustomRulesPage(); SubPage.ABOUT -> AboutPage(if (extensionsEnabled) null else ::activateExtensions); SubPage.LIVE_ISLAND -> LiveIslandSettingsPage(); SubPage.AI -> AiPage(); else -> Unit }
             }
             }
         }
@@ -447,16 +495,16 @@ private fun BlurSurface(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ManagerBottomBar(page: MainPage, onPage: (MainPage) -> Unit, settings: ThemeSettings, backdrop: LayerBackdrop, touchingBar: MutableState<Boolean>) {
+private fun ManagerBottomBar(pages: List<MainPage>, page: MainPage, onPage: (MainPage) -> Unit, settings: ThemeSettings, backdrop: LayerBackdrop, touchingBar: MutableState<Boolean>) {
     when (settings.style) {
         UiStyle.DEFAULT -> NavigationBar {
-            MainPage.entries.forEach { item -> NavigationBarItem(
+            pages.forEach { item -> NavigationBarItem(
                 selected = page == item, onClick = { onPage(item) },
                 icon = { Icon(item.icon, item.label) }, label = { Text(item.label) }
             ) }
         }
         UiStyle.MATERIAL -> ShortNavigationBar {
-            MainPage.entries.forEach { item -> ShortNavigationBarItem(
+            pages.forEach { item -> ShortNavigationBarItem(
                 selected = page == item, onClick = { onPage(item) },
                 icon = { Icon(item.icon, item.label) }, label = { Text(item.label) }
             ) }
@@ -469,15 +517,15 @@ private fun ManagerBottomBar(page: MainPage, onPage: (MainPage) -> Unit, setting
                     .padding(top = 76.dp).background(Brush.verticalGradient(listOf(Color.Transparent, base)))
                     .pointerInput(Unit) { detectTapGestures { } })
                 JellyFloatingBottomBar(
-                    selectedIndex = page.ordinal,
+                    selectedIndex = pages.indexOf(page).coerceAtLeast(0),
                     onPressChange = { touchingBar.value = it },
-                    onSelected = { onPage(MainPage.entries[it]) },
-                    tabsCount = MainPage.entries.size,
+                    onSelected = { onPage(pages[it]) },
+                    tabsCount = pages.size,
                     backdrop = backdrop,
                     blurEnabled = settings.blurBars,
                     modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
                 ) { index, selected ->
-                    val item = MainPage.entries[index]
+                    val item = pages[index]
                     JellyNavigationItem(item.icon, item.label, selected) { onPage(item) }
                 }
             }
@@ -486,7 +534,7 @@ private fun ManagerBottomBar(page: MainPage, onPage: (MainPage) -> Unit, setting
                 top.yukonga.miuix.kmp.basic.NavigationBar(
                     color = if (settings.blurBars) Color.Transparent else MiuixTheme.colorScheme.surface
                 ) {
-                    MainPage.entries.forEach { item ->
+                    pages.forEach { item ->
                         MiuixNavigationBarItem(
                             modifier = Modifier.weight(1f), selected = page == item,
                             onClick = { onPage(item) }, icon = item.icon, label = item.label
@@ -952,7 +1000,6 @@ private fun QueryLogPage(active: Boolean) {
             }
         }
         result.onSuccess {
-            RulePreloadCache.values = it
             userRules = withContext(Dispatchers.Default) { it.mapTo(HashSet()) { rule -> rule.trim().lowercase() } }
             error = null
             Toast.makeText(context, success, Toast.LENGTH_SHORT).show()
@@ -1091,6 +1138,7 @@ private fun ApplicationAllowList(active: Boolean, onSelect: (FilterList) -> Unit
     val scope = rememberCoroutineScope()
     var apps by remember { mutableStateOf(emptyList<DnsApp>()) }
     var allowed by remember { mutableStateOf(emptySet<String>()) }
+    var hits by remember { mutableStateOf(emptyMap<Int,Long>()) }
     var mode by remember { mutableStateOf("") }
     var search by rememberSaveable { mutableStateOf("") }
     var system by rememberSaveable { mutableStateOf(false) }
@@ -1115,6 +1163,7 @@ private fun ApplicationAllowList(active: Boolean, onSelect: (FilterList) -> Unit
                 result.second?.let { apps = it }
                 mode = result.first.first()
                 allowed = result.first.drop(1).filter { ':' in it }.toSet()
+                hits = appDnsHits(result.first)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 error = friendlyError(e)
@@ -1133,7 +1182,10 @@ private fun ApplicationAllowList(active: Boolean, onSelect: (FilterList) -> Unit
         item { FilterListTabs(FilterList.APPS, onSelect) }
         item {
             ManagerCard("应用白名单 · ${selected.size} 组", when (mode) {
-                "active" -> "已启用。选中应用的普通 DNS 查询使用网络原有的 DNS。"
+                "active" -> "已配置。复现后刷新，比较 IPv4 DNS 放行计数。系统代发和缓存可能不计入。"
+                "direct" -> "仅支持应用直发 DNS，系统代发查询可能仍被过滤。"
+                "stale" -> "实际规则与白名单不一致，等待模块重新同步。"
+                "unknown" -> "无法核对实际分流规则，请刷新重试。"
                 "paused" -> "白名单已保存，当前网络或系统不支持分流，暂时按原规则过滤。"
                 "stopped" -> "服务已停止，白名单将在启动后应用。"
                 else -> "选中的应用跳过 DNS 过滤。共享 UID 的应用会一起切换。"
@@ -1167,6 +1219,7 @@ private fun ApplicationAllowList(active: Boolean, onSelect: (FilterList) -> Unit
                     Column(Modifier.weight(1f)) {
                         Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(app.pkg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (checked) hits[app.uid]?.let { Text("IPv4 DNS 放行命中 $it 次", style = MaterialTheme.typography.labelSmall) }
                         Text("UID ${app.uid}" + (if (app.uid >= 100000) " · 用户 ${app.uid / 100000}" else "") +
                             (if (group.size > 1) " · 共享 ${group.size} 个应用" else ""), style = MaterialTheme.typography.labelSmall)
                     }
@@ -1197,7 +1250,7 @@ private fun FiltersPage(active: Boolean) {
         return
     }
     var filters by remember {
-        mutableStateOf(mapOf(FilterList.BLOCK to DEFAULT_FILTERS, FilterList.ALLOW to emptyList()))
+        mutableStateOf(mapOf(FilterList.BLOCK to DEFAULT_FILTERS, FilterList.ALLOW to DEFAULT_ALLOW_FILTERS))
     }
     var cacheRead by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -1217,7 +1270,7 @@ private fun FiltersPage(active: Boolean) {
                 FilterList.entries.filterNot { it == FilterList.APPS }.associateWith { list ->
                     val cached = snapshot.getString(list.key, null)
                     cached?.let { runCatching { parseFilters(JSONArray(it)) }.getOrNull() }
-                        ?: if (list == FilterList.BLOCK) DEFAULT_FILTERS else emptyList()
+                        ?: if (list == FilterList.BLOCK) DEFAULT_FILTERS else DEFAULT_ALLOW_FILTERS
                 }
             }
             cacheRead = true
@@ -1289,7 +1342,7 @@ private fun FiltersPage(active: Boolean) {
     fun setSubscription(list: FilterList, filter: FilterEntry, name: String, url: String, enabled: Boolean) {
         val data = JSONObject().put("name", name).put("url", url).put("enabled", enabled)
         post(list, "set_url", JSONObject().put("url", filter.url).put("data", data),
-            "订阅已保存", seed = enabled && !filter.enabled && filter.id in setOf(1721861844L, 1721861846L, 1735560833L, 1735560834L))
+            "订阅已保存", seed = enabled && !filter.enabled && filter.id in setOf(1721861844L, 1721861846L, 1735560833L, 1735560834L, 1797552001L, 1797552002L))
     }
 
     if (active) LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { reload() }
@@ -1392,8 +1445,180 @@ private fun FiltersPage(active: Boolean) {
     }
 }
 
+private data class StorePlugin(
+    val id: String, val name: String, val version: String, val description: String,
+    val icon: ImageVector, val size: String, val file: String,
+    val statusAction: String, val installAction: String, val removeAction: String,
+    val dataDescription: String,
+)
+
+// Entries bind to explicit, allowlisted bridge actions. No executable paths come from the network.
+private val pluginCatalog = listOf(
+    StorePlugin("tun", "Mihomo 代理", "1.0.0", "订阅管理、节点测速、规则分流和 TUN 代理",
+        Icons.Rounded.NearMe, "27.8 MiB", "AGH-Mihomo-1.0.0-arm64.zip",
+        "plugin-status", "plugin-install", "plugin-remove", "订阅、节点、规则、设置、缓存和专用日志"),
+)
+
 @Composable
-private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: () -> Unit, openRules: () -> Unit, openAbout: () -> Unit, openLiveIsland: () -> Unit, openAi: (() -> Unit)?) {
+private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var query by rememberSaveable { mutableStateOf("") }
+    var managed by rememberSaveable { mutableStateOf(false) }
+    var working by remember { mutableStateOf<String?>(null) }
+    var progress by remember { mutableIntStateOf(0) }
+    var pending by remember { mutableStateOf<StorePlugin?>(null) }
+    var localId by rememberSaveable { mutableStateOf("") }
+    val busy = working != null
+    val managedStates = setOf("ready", "invalid", "residual")
+    val entries = pluginCatalog.filter {
+        (!managed || states[it.id] in managedStates) &&
+            (query.isBlank() || "${it.name} ${it.description} ${it.id}".contains(query.trim(), ignoreCase = true))
+    }
+    fun change(entry: StorePlugin, remove: Boolean = false, uri: Uri? = null) {
+        if (busy) return
+        working = entry.id
+        progress = 0
+        var message = "操作失败"
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val client = ModuleControlClient()
+                    if (remove) {
+                        requireControlSuccess(client.execute(entry.removeAction))
+                    } else {
+                        val archive = java.io.File(context.filesDir, "agh-${entry.id}.zip")
+                        val conn = if (uri != null) null else java.net.URL(
+                            "https://raw.githubusercontent.com/Ceromis/AdGuard-Home-for-Android/main/${entry.id}/${entry.file}"
+                        ).openConnection() as javax.net.ssl.HttpsURLConnection
+                        try {
+                            conn?.apply {
+                                connectTimeout = 15000
+                                readTimeout = 30000
+                                instanceFollowRedirects = false
+                                if (responseCode != 200) throw IOException("GitHub 下载失败 (HTTP $responseCode)")
+                            }
+                            val input = if (uri != null) context.contentResolver.openInputStream(uri) else conn?.inputStream
+                            (input ?: throw IOException("无法打开插件包")).use { source ->
+                                archive.outputStream().use { out ->
+                                    val buf = ByteArray(65536)
+                                    var total = 0
+                                    while (true) {
+                                        val n = source.read(buf)
+                                        if (n < 0) break
+                                        total += n
+                                        if (total > 48 * 1024 * 1024) throw IOException("插件包过大")
+                                        out.write(buf, 0, n)
+                                        val size = conn?.contentLength ?: -1
+                                        if (size > 0) progress = (100L * total / size).toInt().coerceIn(0, 100)
+                                    }
+                                }
+                            }
+                            requireControlSuccess(client.execute(entry.installAction))
+                        } finally {
+                            conn?.disconnect()
+                            archive.delete()
+                        }
+                    }
+                }
+                message = if (remove) "已移除插件及全部插件数据" else "${entry.name} 安装完成"
+            } catch (e: IOException) {
+                message = e.message ?: "操作失败"
+            } catch (e: SecurityException) {
+                message = "无法读取插件包，请重新选择"
+            } finally {
+                working = null
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                refresh()
+            }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val entry = pluginCatalog.find { it.id == localId }
+        if (uri != null && entry != null) change(entry, uri = uri)
+    }
+    pending?.let { entry ->
+        val action = if (states[entry.id] == "residual") "清理残留" else "卸载"
+        ConfirmDialog("$action · ${entry.name}", "将自动停止正在运行的插件，并永久删除该插件的${entry.dataDescription}。此操作无法撤销。", action, { pending = null }) {
+            pending = null
+            change(entry, remove = true)
+        }
+    }
+    PageList {
+        item {
+            OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
+                placeholder = { Text("搜索插件或功能") },
+                leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "清空") } })
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilterChip(selected = !managed, onClick = { managed = false }, label = { Text("全部") })
+                FilterChip(selected = managed, onClick = { managed = true }, label = { Text("已安装") })
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = refresh, enabled = !busy) { Icon(Icons.Rounded.Refresh, "刷新插件状态") }
+            }
+        }
+        if (entries.isEmpty()) item { ManagerCard(if (query.isNotBlank()) "没有匹配的插件" else "暂无已安装插件") }
+        items(entries, key = { it.id }) { entry ->
+            val state = states[entry.id]
+            val residual = state == "residual"
+            val tint = MaterialTheme.colorScheme.primary
+            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Box(Modifier.size(52.dp).background(tint, RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
+                            Icon(entry.icon, null, Modifier.size(29.dp), tint = MaterialTheme.colorScheme.onPrimary)
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.name, style = MaterialTheme.typography.titleMedium)
+                            Text("v${entry.version} · ${entry.size}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (state in managedStates) {
+                            OutlinedButton(enabled = !busy, onClick = { pending = entry }) {
+                                Text(if (residual) "清理残留" else "卸载", color = MaterialTheme.colorScheme.error)
+                            }
+                        } else {
+                            Button(enabled = !busy && state == "missing", onClick = { change(entry) }) { Text("安装") }
+                        }
+                    }
+                    Text(entry.description, style = MaterialTheme.typography.bodyMedium)
+                    if (working == entry.id) {
+                        if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                        else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    Text(when (state) {
+                        "ready" -> "已安装 · 卸载时将自动停止代理"
+                        "residual" -> "已卸载 · 保留有旧版订阅或设置"
+                        "invalid" -> "插件不完整，请卸载后重新安装"
+                        "offline" -> "未连接到主模块，请检查后刷新"
+                        "missing" -> "可供安装"
+                        else -> "正在检测…"
+                    }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (state == "missing" || residual) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (residual) TextButton(enabled = !busy, onClick = { change(entry) }) { Text("重新安装") }
+                            TextButton(enabled = !busy, onClick = {
+                                localId = entry.id
+                                picker.launch(arrayOf("*/*"))
+                            }) { Text("本地安装") }
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Ceromis/AdGuard-Home-for-Android/tree/main/${entry.id}"))) }
+                                    .onFailure { Toast.makeText(context, "请检查浏览器", Toast.LENGTH_SHORT).show() }
+                            }) { Text("GitHub") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPage(openPlugins: () -> Unit, openProxy: () -> Unit, openTheme: () -> Unit, openDns: () -> Unit, openRules: () -> Unit, openAbout: () -> Unit, openLiveIsland: () -> Unit, openAi: (() -> Unit)?) {
     val context = LocalContext.current; val theme = LocalThemeSettings.current; val api = remember { ApiClient.getInstance() }; val control = remember { ModuleControlClient() }
     val scope = rememberCoroutineScope(); var message by remember { mutableStateOf<String?>(null) }; var taskFailed by remember { mutableStateOf(false) }; var busy by remember { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<ConfirmKind?>(null) }
@@ -1404,20 +1629,6 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
         portValue = TextFieldValue(api.getPort().toString())
         portError = null
         portDialog = true
-    }
-    LaunchedEffect(Unit) {
-        if (RulePreloadCache.values == null) withContext(Dispatchers.IO) {
-            suspend fun fetch(): Result<List<String>> = runCatching {
-                val array = api.get("/control/filtering/status").optJSONArray("user_rules") ?: JSONArray()
-                List(array.length()) { array.optString(it) }.filter(String::isNotBlank)
-            }
-            var result = fetch()
-            if (result.isFailure) {
-                syncApiPortFromBridge()
-                result = fetch()
-            }
-            result.onSuccess { RulePreloadCache.values = it }
-        }
     }
     fun task(progress: String, success: String, block: () -> Unit) = scope.launch {
         if (busy) return@launch
@@ -1430,6 +1641,7 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
     }
     if (theme.value.style == UiStyle.MIUIX) {
         MiuixSettingsContent(
+            openPlugins = openPlugins,
             openProxy = openProxy,
             openTheme = openTheme,
             openDns = openDns,
@@ -1459,6 +1671,7 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
         item { EntryCard("核心管理", "打开 AdGuard Home 自带的完整管理界面。") {
             context.startActivity(Intent(context, CoreConsoleActivity::class.java))
         } }
+        item { EntryCard("插件市场", "浏览、安装和卸载插件。", openPlugins) }
         item { EntryCard("订阅兼容", "管理多个代理订阅链接，支持单条编辑和删除。", openProxy) }
         item { EntryCard("主题", "混合、Miuix 与 Material，支持暗色和自定义配色。", openTheme) }
         item { EntryCard("灵动岛", "ColorOS / 澎湃 OS 顶部胶囊，实时显示过滤状态。", openLiveIsland) }
@@ -1601,6 +1814,7 @@ private fun SettingsPage(openProxy: () -> Unit, openTheme: () -> Unit, openDns: 
 
 @Composable
 private fun MiuixSettingsContent(
+    openPlugins: () -> Unit,
     openProxy: () -> Unit,
     openTheme: () -> Unit,
     openDns: () -> Unit,
@@ -1640,6 +1854,11 @@ private fun MiuixSettingsContent(
                     title = "核心管理", summary = "DNS 设置、重写、客户端与其他核心功能",
                     startAction = { MiuixIcon(Icons.Rounded.AdminPanelSettings, null, Modifier.padding(end = 6.dp)) },
                     onClick = openCore,
+                )
+                ArrowPreference(
+                    title = "插件市场", summary = "浏览、安装和卸载插件",
+                    startAction = { MiuixIcon(Icons.Rounded.Extension, null, Modifier.padding(end = 6.dp)) },
+                    onClick = openPlugins,
                 )
                 ArrowPreference(
                     title = "订阅兼容", summary = "管理多个代理订阅链接",
@@ -1999,7 +2218,6 @@ private fun CustomRulesPage() {
     var nextRuleId by remember { mutableLongStateOf(0L) }
     var editing by remember { mutableStateOf<Int?>(null) }
     var deleting by remember { mutableStateOf<Int?>(null) }
-    var confirmFactoryRestore by remember { mutableStateOf(false) }
     var value by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -2007,13 +2225,23 @@ private fun CustomRulesPage() {
     var dragDistance by remember { mutableFloatStateOf(0f) }
     var lastQuickIndex by remember { mutableIntStateOf(-1) }
 
+    var rulesReady by remember { mutableStateOf(false) }
     fun load() = scope.launch {
+        rulesReady = false
         val result = withContext(Dispatchers.IO) { runCatching {
-            val array = api.get("/control/filtering/status").optJSONArray("user_rules") ?: JSONArray()
+            fun fetch(): JSONArray {
+                val status = api.get("/control/filtering/status")
+                return if (status.has("user_rules") && status.isNull("user_rules")) JSONArray()
+                else status.getJSONArray("user_rules")
+            }
+            val array = runCatching { fetch() }.getOrElse {
+                syncApiPortFromBridge()
+                fetch()
+            }
             List(array.length()) { array.optString(it) }.filter(String::isNotBlank)
         } }
         result.onSuccess { values ->
-            RulePreloadCache.values = values
+            rulesReady = true
             if (rules.map(EditableRule::value) != values) {
                 rules.clear()
                 rules.addAll(values.map { EditableRule(nextRuleId++, it) })
@@ -2024,7 +2252,7 @@ private fun CustomRulesPage() {
     }
 
     fun save(next: List<EditableRule>, message: String, scrollTo: Int? = null, replaceUi: Boolean = true) = scope.launch {
-        if (busy) return@launch
+        if (busy || !rulesReady) return@launch
         busy = true
         val result = withContext(Dispatchers.IO) { runCatching {
             api.post("/control/filtering/set_rules", JSONObject().put("rules", JSONArray(next.map(EditableRule::value))))
@@ -2039,9 +2267,6 @@ private fun CustomRulesPage() {
     }
 
     LaunchedEffect(Unit) {
-        RulePreloadCache.values?.let { cached ->
-            if (rules.isEmpty()) rules.addAll(cached.map { EditableRule(nextRuleId++, it) })
-        }
         load()
     }
     val theme = LocalThemeSettings.current.value
@@ -2059,15 +2284,12 @@ private fun CustomRulesPage() {
                     Button(
                         onClick = { editing = -1; value = "" },
                         modifier = Modifier.weight(1f),
-                        enabled = !busy,
+                        enabled = !busy && rulesReady,
                     ) { Icon(Icons.Rounded.Add, null); Spacer(Modifier.width(6.dp)); Text("新建规则") }
-                    OutlinedButton(onClick = { confirmFactoryRestore = true }, enabled = !busy) {
-                        Icon(Icons.Rounded.Restore, null); Spacer(Modifier.width(6.dp)); Text("恢复出厂规则")
-                    }
                 }
             }
             error?.let { item { ErrorText(it) } }
-            if (rules.isEmpty() && error == null) item { ManagerCard("暂无自定义规则", "新建的规则会追加在列表最下方。") }
+            if (rulesReady && rules.isEmpty() && error == null) item { ManagerCard("暂无自定义规则", "内置拦截和放行由「过滤」中的 Ceromis 订阅管理。这里仅保存你添加的规则。") }
             itemsIndexed(rules, key = { _, rule -> rule.id }) { index, rule ->
                 Card(
                     modifier = Modifier
@@ -2232,30 +2454,6 @@ private fun CustomRulesPage() {
             }) { Text("确认删除") } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
         )
-    }
-    if (confirmFactoryRestore) ConfirmDialog(
-        "恢复出厂规则",
-        "确定使用安装时备份的默认规则覆盖当前自定义规则吗？当前自定义修改将被替换。",
-        "确认恢复",
-        { confirmFactoryRestore = false },
-    ) {
-        confirmFactoryRestore = false
-        scope.launch {
-            if (busy) return@launch
-            busy = true
-            val result = withContext(Dispatchers.IO) { runCatching {
-                val factory = requireControlSuccess(ModuleControlClient().execute("factory-rules")).output.lines().map(String::trim).filter(String::isNotBlank)
-                api.post("/control/filtering/set_rules", JSONObject().put("rules", JSONArray(factory)))
-                factory
-            } }
-            result.onSuccess { values ->
-                rules.clear(); rules.addAll(values.map { EditableRule(nextRuleId++, it) })
-                RulePreloadCache.values = values
-                Toast.makeText(context, "已恢复出厂规则", Toast.LENGTH_SHORT).show()
-                error = null
-            }.onFailure { error = friendlyError(it) }
-            busy = false
-        }
     }
 }
 

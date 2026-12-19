@@ -5,9 +5,8 @@
 # 功能：Magisk/KernelSU 模块安装时执行，负责：
 #   1. 验证设备架构（仅支持 arm64-v8a）
 #   2. 备份系统 IFW（Intent Firewall）状态
-#   3. 备份出厂用户规则
-#   4. 备份私有 DNS 设置
-#   5. 安装配套的 Android 管理器 App
+#   3. 备份私有 DNS 设置
+#   4. 安装配套的 Android 管理器 App
 #
 # 执行时机：模块首次安装或升级时
 # 执行环境：Magisk/KernelSU 的模块安装框架
@@ -17,9 +16,9 @@
 # 安装信息提示
 # 在模块管理器界面显示安装进度和基本信息
 # ------------------------------------------------------------------------------
-ui_print "- Installing bundled ARM64 AdGuard Home"
-ui_print "- Native Android app provides the management panel"
-ui_print "- Local API default: http://127.0.0.1:3000 (configurable in the app)"
+ui_print "- Installing ARM64 AdGuard Home"
+ui_print "- Optional proxy plugin available in Settings > Plugins"
+ui_print "- Local API default: http://127.0.0.1:3000 (AGH)"
 ui_print "- Default credentials: root / root"
 
 # ==============================================================================
@@ -28,7 +27,6 @@ ui_print "- Default credentials: root / root"
 DATA_DIR=/data/adb/agh                                        # 数据持久化目录
 IFW_DIR=/data/system/ifw                                      # Android Intent Firewall 目录
 IFW_BACKUP=$DATA_DIR/ifw-backup                               # IFW 备份目录
-FACTORY_RULES_BACKUP=$DATA_DIR/factory-user-rules.txt          # 出厂用户规则备份
 
 if [ "$(getprop ro.product.cpu.abi)" != "arm64-v8a" ]; then
   abort "This package contains an ARM64 binary and requires arm64-v8a."
