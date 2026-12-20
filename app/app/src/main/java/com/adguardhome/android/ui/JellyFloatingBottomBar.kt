@@ -33,6 +33,8 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.LayoutDirection
@@ -87,10 +89,21 @@ fun JellyFloatingBottomBar(
     val stretch by animateFloatAsState(speed, spring(.65f, 310f), label = "lens stretch")
     val light = rememberGlassLight()
     val bloomLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val dropShadowLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val lensSample = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    var lensBoxOrigin by remember { mutableStateOf(Offset.Zero) }
     val screenDensity = androidx.compose.ui.platform.LocalDensity.current
-    DisposableEffect(bloomLayer, screenDensity) {
+    val lensBlur = remember(screenDensity) {
+        if (supportsBarBlur()) {
+            val r = with(screenDensity) { 1.6.dp.toPx() }
+            BlurEffect(r, r, TileMode.Clamp)
+        } else null
+    }
+    DisposableEffect(bloomLayer, dropShadowLayer, screenDensity) {
         val radius = with(screenDensity) { 2.4.dp.toPx() }
         bloomLayer?.renderEffect = BlurEffect(radius, radius, TileMode.Decal)
+        val shadowRadius = with(screenDensity) { 6.dp.toPx() }
+        dropShadowLayer?.renderEffect = BlurEffect(shadowRadius, shadowRadius, TileMode.Decal)
         onDispose { }
     }
     val surface = MaterialTheme.colorScheme.surface
@@ -107,8 +120,8 @@ fun JellyFloatingBottomBar(
         priming = false
     }
     val bar = if (blurEnabled && supportsBarBlur()) {
-        Modifier.textureBlur(backdrop, RectangleShape, 13f, surface.copy(alpha = .44f))
-    } else Modifier.background(surface.copy(alpha = .78f))
+        Modifier.textureBlur(backdrop, RectangleShape, 13f, surface.copy(alpha = if (dark) .44f else .52f))
+    } else Modifier.background(surface.copy(alpha = if (dark) .78f else .84f))
 
     // Read animated values only in the draw/layer passes, keeping the tab row stable.
     val lens = {
@@ -121,18 +134,18 @@ fun JellyFloatingBottomBar(
         if (priming && current.pressure < .002f) current.copy(pressure = .002f) else current
     }
     Box(modifier.height(88.dp), contentAlignment = Alignment.Center) {
-        // Keep the shadow outline stable. Never switch the hardware clip to a
-        // moving, concave union when the lens crosses the rail.
+        // Layer 1: Outer elevation shadow for the rail (clipped outside rail and droplet).
         Box(Modifier.matchParentSize().graphicsLayer {
             translationX = maxPull.toPx() * pull
         }.drawWithCache {
             val rail = Path().apply { addRoundRect(railBounds(size, density)) }
             val aperture = Path()
             onDrawWithContent {
-                // Keep the elevation shadow outside the translucent glass.
-                val r = lens().onBackdrop(size, density)
+                val drop = lens()
+                val r = drop.onBackdrop(size, density)
+                val radius = CornerRadius(min(r.width, r.height) / 2)
                 aperture.reset()
-                aperture.addRoundRect(RoundRect(r, CornerRadius(min(r.width, r.height) / 2)))
+                aperture.addRoundRect(RoundRect(r, radius))
                 clipPath(rail, ClipOp.Difference) {
                     clipPath(aperture, ClipOp.Difference) { this@onDrawWithContent.drawContent() }
                 }
@@ -141,37 +154,179 @@ fun JellyFloatingBottomBar(
             shape = RailOutline
             shadowElevation = 7.dp.toPx()
         })
+        // Layer 2: Base frosted rail backing. Cross-fades cleanly out under the expanded
+        // droplet before the droplet exits the 64dp rail so no milky seam crosses the lens.
         Box(Modifier.matchParentSize().graphicsLayer {
             translationX = maxPull.toPx() * pull
-            // Isolate the mask from the page, highlights and tab labels.
             compositingStrategy = CompositingStrategy.Offscreen
         }.drawWithCache {
             val rail = Path().apply { addRoundRect(railBounds(size, density)) }
-            val aperture = Path()
             onDrawWithContent {
                 val drop = lens()
-                if (drop.pressure == 0f) {
-                    clipPath(rail) { this@onDrawWithContent.drawContent() }
-                } else {
-                    val r = drop.onBackdrop(size, density)
+                clipPath(rail) {
+                    this@onDrawWithContent.drawContent()
+                    if (drop.pressure > .001f) {
+                        val r = drop.onBackdrop(size, density)
+                        val radius = CornerRadius(min(r.width, r.height) / 2)
+                        val fade = (drop.pressure / .30f).coerceIn(0f, 1f)
+                        drawRoundRect(Color.Black, r.topLeft, r.size, radius,
+                            alpha = fade, blendMode = BlendMode.DstOut)
+                    }
+                }
+            }
+        }.then(bar))
+        // Layer 2.5: Soft 360-degree outer elevation shadow cast by the raised droplet
+        // onto both the page (top/bottom overhang) and the rail beneath (left/right edges).
+        Box(Modifier.matchParentSize().graphicsLayer {
+            translationX = maxPull.toPx() * pull
+        }.drawWithCache {
+            val aperture = Path()
+            onDrawBehind {
+                val drop = lens()
+                if (drop.pressure <= .001f || size.width < 1f || size.height < 1f) return@onDrawBehind
+                val r = drop.onBackdrop(size, density)
+                val radius = CornerRadius(min(r.width, r.height) / 2)
+                aperture.reset()
+                aperture.addRoundRect(RoundRect(r, radius))
+                clipPath(aperture, ClipOp.Difference) {
+                    val shadowColor = Color.Black.copy(alpha = (if (dark) .34f else .18f) * drop.pressure)
+                    val yOffset = 2.dp.toPx() * drop.pressure
+                    if (dropShadowLayer != null) {
+                        val inset = 12.dp.roundToPx()
+                        dropShadowLayer.record(
+                            androidx.compose.ui.unit.Density(density, fontScale),
+                            layoutDirection,
+                            IntSize(size.width.roundToInt() + inset * 2, size.height.roundToInt() + inset * 2),
+                        ) {
+                            translate(inset.toFloat(), inset.toFloat()) {
+                                drawRoundRect(
+                                    color = shadowColor,
+                                    topLeft = r.topLeft + Offset(0f, yOffset),
+                                    size = r.size,
+                                    cornerRadius = radius,
+                                )
+                            }
+                        }
+                        translate(-inset.toFloat(), -inset.toFloat()) { drawLayer(dropShadowLayer) }
+                    } else {
+                        val spread = 3.dp.toPx() * drop.pressure
+                        val expanded = r.inflate(spread).translate(0f, yOffset)
+                        drawRoundRect(
+                            color = shadowColor.copy(alpha = shadowColor.alpha * .45f),
+                            topLeft = expanded.topLeft,
+                            size = expanded.size,
+                            cornerRadius = CornerRadius(min(expanded.width, expanded.height) / 2),
+                        )
+                    }
+                }
+            }
+        })
+        // Layer 3: Dedicated magnified droplet glass layer.
+        // Keeps the refracted optical backdrop 100% opaque (or frosted glass body when blur is off)
+        // with a luminous light/dark glass sheen so light mode never turns into a transparent cutout.
+        Box(Modifier.matchParentSize()
+            .onGloballyPositioned { lensBoxOrigin = it.positionInRoot() }
+            .graphicsLayer {
+                val drop = lens()
+                val fade = (drop.pressure / .30f).coerceIn(0f, 1f)
+                translationX = maxPull.toPx() * pull
+                alpha = if (drop.pressure > .001f) fade else if (priming) .004f else 0f
+                compositingStrategy = CompositingStrategy.Offscreen
+            }.drawWithCache {
+                val aperture = Path()
+                onDrawWithContent {
+                    val eff = effectiveLens()
+                    if (eff.pressure <= .001f || size.width < 1f || size.height < 1f) return@onDrawWithContent
+                    val drop = lens()
+                    val p = drop.pressure
+                    val r = eff.onBackdrop(size, density)
                     val radius = CornerRadius(min(r.width, r.height) / 2)
                     aperture.reset()
                     aperture.addRoundRect(RoundRect(r, radius))
-                    drawContent()
-                    clipPath(rail, ClipOp.Difference) {
-                        clipPath(aperture, ClipOp.Difference) {
-                            drawRect(Color.Black, blendMode = BlendMode.Clear)
+                    clipPath(aperture) {
+                        this@onDrawWithContent.drawContent()
+                        val hasLiveBackdrop = blurEnabled && backdrop.layer != null && lensSample != null
+                        if (hasLiveBackdrop) {
+                            val sheen = if (dark) {
+                                Brush.verticalGradient(
+                                    0f to Color.White.copy(.11f),
+                                    .38f to surface.copy(.18f),
+                                    1f to Color.White.copy(.06f),
+                                    startY = r.top,
+                                    endY = r.bottom,
+                                )
+                            } else {
+                                Brush.verticalGradient(
+                                    0f to Color.White.copy(.46f),
+                                    .36f to Color.White.copy(.20f),
+                                    .76f to Color(0xFFEAF0F8).copy(.26f),
+                                    1f to Color(0xFFDCE6F4).copy(.36f),
+                                    startY = r.top,
+                                    endY = r.bottom,
+                                )
+                            }
+                            drawRect(sheen, r.topLeft, r.size)
+                        } else {
+                            val body = if (dark) {
+                                Brush.verticalGradient(
+                                    0f to lerp(surface, Color.White, .14f).copy(.86f),
+                                    .45f to surface.copy(.72f),
+                                    1f to lerp(surface, Color.White, .07f).copy(.82f),
+                                    startY = r.top,
+                                    endY = r.bottom,
+                                )
+                            } else {
+                                Brush.verticalGradient(
+                                    0f to Color.White.copy(.93f),
+                                    .42f to Color(0xFFF3F6FB).copy(.80f),
+                                    .80f to Color(0xFFE8EEF8).copy(.86f),
+                                    1f to Color(0xFFDCE5F3).copy(.90f),
+                                    startY = r.top,
+                                    endY = r.bottom,
+                                )
+                            }
+                            drawRect(body, r.topLeft, r.size)
+                        }
+                        if (p > .001f) {
+                            val lensLight = light.value + PI.toFloat() / 2
+                            val spot = r.center + Offset(
+                                cos(lensLight) * r.width * .32f,
+                                sin(lensLight) * r.height * .30f,
+                            )
+                            drawRect(
+                                Brush.radialGradient(
+                                    0f to Color.White.copy((if (dark) .14f else .42f) * p),
+                                    .55f to Color.White.copy((if (dark) .04f else .14f) * p),
+                                    1f to Color.Transparent,
+                                    center = spot,
+                                    radius = max(r.width, r.height) * .72f,
+                                ),
+                                r.topLeft,
+                                r.size,
+                            )
                         }
                     }
-                    // Fade the backing across the entire lens, including the
-                    // part outside the rail. Keep a little contrast for labels.
-                    drawRoundRect(Color.Black, r.topLeft, r.size, radius,
-                        alpha = .68f * drop.pressure, blendMode = BlendMode.DstOut)
                 }
-            }
-        }.graphicsLayer {
-            renderEffect = if (blurEnabled) shaders?.backdrop?.effect(size, density, effectiveLens(), accent) else null
-        }.then(bar))
+            }.graphicsLayer {
+                val eff = effectiveLens()
+                renderEffect = if (blurEnabled && backdrop.layer != null && eff.pressure >= .001f) {
+                    shaders?.backdrop?.effect(size, density, eff, accent)
+                } else null
+            }.drawBehind {
+                val eff = effectiveLens()
+                if (eff.pressure <= .001f || size.width < 1f || size.height < 1f) return@drawBehind
+                val source = if (blurEnabled) backdrop.layer else null
+                if (source != null && lensSample != null) {
+                    val pullPx = maxPull.toPx() * pull
+                    val delta = backdrop.origin - lensBoxOrigin - Offset(pullPx, 0f)
+                    lensSample.record {
+                        translate(delta.x, delta.y) { drawLayer(source) }
+                    }
+                    lensSample.renderEffect = lensBlur
+                    drawRect(surface)
+                    drawLayer(lensSample)
+                }
+            })
         Box(Modifier.fillMaxSize().padding(12.dp).pointerInput(tabsCount, rtl) {
             awaitEachGesture {
                 val first = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -240,29 +395,65 @@ fun JellyFloatingBottomBar(
                     glint(rail, railLight + PI.toFloat(), .30f, 1.2f, false, false)
                 }
                 drawRoundRect(if (dark) Color.White else Color.Black, rect.topLeft, rect.size, radius,
-                    alpha = .11f * (1f - p))
+                    alpha = (if (dark) .11f else .095f) * (1f - p))
                 if (p > .001f) {
-                    val bevel = Brush.verticalGradient(0f to Color.Black.copy(.10f),
-                        .20f to Color.Transparent, .72f to Color.Transparent, 1f to Color.Black.copy(.035f),
-                        startY = rect.top, endY = rect.bottom)
+                    val bevel = Brush.verticalGradient(
+                        0f to Color(0xFF0D1926).copy(if (dark) .12f else .14f),
+                        .20f to Color.Transparent,
+                        .74f to Color.Transparent,
+                        1f to Color(0xFF0D1926).copy(if (dark) .04f else .09f),
+                        startY = rect.top,
+                        endY = rect.bottom,
+                    )
                     drawRoundRect(bevel, rect.topLeft, rect.size, radius, alpha = p)
-                    drawRoundRect(Color.Black, rect.topLeft, rect.size, radius,
-                        alpha = .22f * p, style = Stroke(1.25.dp.toPx()))
+                    val rimStroke = if (dark) {
+                        Brush.verticalGradient(
+                            0f to Color.Black.copy(.24f),
+                            1f to Color.Black.copy(.18f),
+                            startY = rect.top,
+                            endY = rect.bottom,
+                        )
+                    } else {
+                        Brush.verticalGradient(
+                            0f to Color(0xFF0F172A).copy(.14f),
+                            .5f to Color(0xFF0F172A).copy(.09f),
+                            1f to Color(0xFF0F172A).copy(.24f),
+                            startY = rect.top,
+                            endY = rect.bottom,
+                        )
+                    }
+                    drawRoundRect(rimStroke, rect.topLeft, rect.size, radius,
+                        alpha = p, style = Stroke(1.25.dp.toPx()))
+                    // Light-mode inner luminous meniscus ring sits inside the dark contour so
+                    // bright white glass edges stay crisp against bright white pages.
+                    if (!dark) {
+                        val innerRim = rect.deflate(1.3.dp.toPx())
+                        val innerRadius = CornerRadius(min(innerRim.width, innerRim.height) / 2)
+                        val innerBrush = Brush.verticalGradient(
+                            0f to Color.White.copy(.95f),
+                            .45f to Color.White.copy(.32f),
+                            1f to Color.White.copy(.72f),
+                            startY = innerRim.top,
+                            endY = innerRim.bottom,
+                        )
+                        drawRoundRect(innerBrush, innerRim.topLeft, innerRim.size, innerRadius,
+                            alpha = p, style = Stroke(1.2.dp.toPx()))
+                    }
                 }
                 // Bloom extends outside both outlines, with a sharp reflection above it.
                 drawBloom(bloomLayer) {
                     clipPath(mask, ClipOp.Difference) {
-                        glint(rail, railLight, .75f, 1.35f, true, false)
-                        glint(rail, railLight + PI.toFloat(), .30f, 1.2f, true, false)
+                        glint(rail, railLight, .75f, 1.35f, true, false, dark)
+                        glint(rail, railLight + PI.toFloat(), .30f, 1.2f, true, false, dark)
                     }
                     if (p > .001f) {
-                        glint(rect, lensLight, p, .82f, true, true)
-                        glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, true, true)
+                        glint(rect, lensLight, p, .82f, true, true, dark)
+                        glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, true, true, dark)
                     }
                 }
                 if (p > .001f) {
-                    glint(rect, lensLight, p, .82f, false, true)
-                    glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, false, true)
+                    glint(rect, lensLight, p, .82f, false, true, dark)
+                    glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, false, true, dark)
                 }
             })
             Row(Modifier.fillMaxSize().selectableGroup().graphicsLayer {
@@ -311,12 +502,13 @@ fun RowScope.JellyNavigationItem(icon: ImageVector, label: String, selected: Boo
 
 // Port of the two opposing radial highlights in Ceromis _GlassLighting.
 private fun DrawScope.glint(rect: Rect, direction: Float, strength: Float,
-                            spread: Float, bloom: Boolean, lens: Boolean) {
+                            spread: Float, bloom: Boolean, lens: Boolean, dark: Boolean = true) {
     val light = rect.center + Offset(cos(direction) * rect.width * .47f,
         sin(direction) * rect.height * .46f)
+    val midTint = if (dark || !lens) Color.White else Color(0xFFD8E8FF)
     val brush = Brush.radialGradient(
-        0f to Color.White.copy(strength), .30f to Color.White.copy(.78f * strength),
-        1f to Color.White.copy(0f), center = light, radius = rect.height * spread)
+        0f to Color.White.copy(strength), .30f to midTint.copy(.78f * strength),
+        1f to midTint.copy(0f), center = light, radius = rect.height * spread)
     val edge = rect.deflate(1.2.dp.toPx())
     val width = if (bloom) 3.5f else if (lens) 1.65f else 1f
     drawRoundRect(brush, edge.topLeft, edge.size, CornerRadius(min(edge.width, edge.height) / 2),

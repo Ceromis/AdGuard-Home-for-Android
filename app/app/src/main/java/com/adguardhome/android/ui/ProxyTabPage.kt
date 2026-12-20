@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.os.SystemClock
 import android.util.Base64
 import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
@@ -80,6 +81,7 @@ import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 private enum class ProxySection(val label: String) {
     OVERVIEW("概览"),
@@ -262,6 +264,53 @@ private fun delayLabel(delayMs: Int): String = when {
     else -> "${delayMs} ms"
 }
 
+internal fun parseEtimeSeconds(raw: String): Long? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    val daySep = text.indexOf('-')
+    val days: Long
+    val timePart: String
+    if (daySep >= 0) {
+        days = text.substring(0, daySep).toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        timePart = text.substring(daySep + 1)
+    } else {
+        days = 0L
+        timePart = text
+    }
+    val parts = timePart.split(':')
+    val hours: Long
+    val minutes: Long
+    val seconds: Long
+    when (parts.size) {
+        2 -> {
+            hours = 0L
+            minutes = parts[0].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+            seconds = parts[1].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        }
+        3 -> {
+            hours = parts[0].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+            minutes = parts[1].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+            seconds = parts[2].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        }
+        else -> return null
+    }
+    return days * 86_400L + hours * 3_600L + minutes * 60L + seconds
+}
+
+internal fun formatEtimeSeconds(totalSeconds: Long): String {
+    val safe = totalSeconds.coerceAtLeast(0L)
+    val days = safe / 86_400L
+    val remAfterDays = safe % 86_400L
+    val hours = remAfterDays / 3_600L
+    val minutes = (remAfterDays % 3_600L) / 60L
+    val seconds = remAfterDays % 60L
+    return when {
+        days > 0L -> String.format(Locale.US, "%d-%02d:%02d:%02d", days, hours, minutes, seconds)
+        hours > 0L -> String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+        else -> String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+
 @Composable
 fun ProxyTabPage(active: Boolean) {
     val context = LocalContext.current
@@ -273,6 +322,8 @@ fun ProxyTabPage(active: Boolean) {
     var settingsSubTab by rememberSaveable { mutableStateOf(SettingsSubTab.CORE) }
 
     var status by remember { mutableStateOf(BoxStatus()) }
+    var uptimeAnchorPid by remember { mutableIntStateOf(0) }
+    var uptimeStartElapsedMs by remember { mutableStateOf<Long?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -332,19 +383,36 @@ fun ProxyTabPage(active: Boolean) {
     var confirmResetConfig by remember { mutableStateOf(false) }
 
     suspend fun loadStatusAndRuntime(includeLists: Boolean = false) {
+        val reqStartMs = SystemClock.elapsedRealtime()
         val statusRes = withContext(Dispatchers.IO) {
             runCatching { parseBoxStatus(requireBoxOk(control.execute("box-status"))) }
         }
+        val sampleAtMs = (reqStartMs + SystemClock.elapsedRealtime()) / 2L
         statusRes.onSuccess { st ->
             status = st
             error = null
             if (st.running) {
+                val parsedSec = parseEtimeSeconds(st.uptime)
+                if (st.pid > 0 && parsedSec != null) {
+                    val computedStartMs = sampleAtMs - parsedSec * 1_000L
+                    val existingStartMs = uptimeStartElapsedMs
+                    val samePid = st.pid == uptimeAnchorPid
+                    if (!samePid || existingStartMs == null || abs(computedStartMs - existingStartMs) > 2_500L) {
+                        uptimeAnchorPid = st.pid
+                        uptimeStartElapsedMs = computedStartMs
+                    }
+                } else if (st.pid != uptimeAnchorPid) {
+                    uptimeAnchorPid = st.pid
+                    uptimeStartElapsedMs = null
+                }
                 val rt = withContext(Dispatchers.IO) { runCatching { ClashApiClient.fetchRuntime() } }
                 rt.onSuccess { snap ->
                     runtime = snap
 
                 }
             } else {
+                uptimeAnchorPid = 0
+                uptimeStartElapsedMs = null
                 runtime = null
                 connections = null
                 liveRules = emptyList()
@@ -564,6 +632,8 @@ fun ProxyTabPage(active: Boolean) {
                     ProxyHeroCard(
                         status = status,
                         runtime = runtime,
+                        uptimeStartElapsedMs = uptimeStartElapsedMs,
+                        tickingUptime = active,
                         busy = busy,
                         onToggleRun = {
                             if (status.running) {
@@ -1628,6 +1698,8 @@ private fun ProxySectionTabs(selected: ProxySection, onSelect: (ProxySection) ->
 private fun ProxyHeroCard(
     status: BoxStatus,
     runtime: ProxyRuntimeSnapshot?,
+    uptimeStartElapsedMs: Long?,
+    tickingUptime: Boolean,
     busy: Boolean,
     onToggleRun: () -> Unit,
     onRestart: () -> Unit,
@@ -1656,13 +1728,12 @@ private fun ProxyHeroCard(
                     style = MaterialTheme.typography.titleLarge,
                     color = if (status.running) okColor else MaterialTheme.colorScheme.onSurface,
                 )
-                Text(
-                    buildString {
-                        append("Mihomo ${status.coreVersion}")
-                        if (status.running && status.uptime.isNotBlank()) append(" · 运行 ${status.uptime}")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                ProxyUptimeSubtitle(
+                    coreVersion = status.coreVersion,
+                    running = status.running,
+                    rawUptime = status.uptime,
+                    uptimeStartElapsedMs = uptimeStartElapsedMs,
+                    ticking = tickingUptime,
                 )
             }
             Column(horizontalAlignment = Alignment.End) {
@@ -1713,6 +1784,48 @@ private fun ProxyHeroCard(
             }
         }
     }
+}
+
+@Composable
+private fun ProxyUptimeSubtitle(
+    coreVersion: String,
+    running: Boolean,
+    rawUptime: String,
+    uptimeStartElapsedMs: Long?,
+    ticking: Boolean,
+) {
+    var displayedUptime by remember(running, rawUptime, uptimeStartElapsedMs) {
+        mutableStateOf(
+            if (running && uptimeStartElapsedMs != null) {
+                formatEtimeSeconds((SystemClock.elapsedRealtime() - uptimeStartElapsedMs).coerceAtLeast(0L) / 1_000L)
+            } else {
+                rawUptime
+            }
+        )
+    }
+    LaunchedEffect(ticking, running, uptimeStartElapsedMs) {
+        val startMs = uptimeStartElapsedMs
+        if (!ticking || !running || startMs == null) return@LaunchedEffect
+        while (true) {
+            val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+            val nextText = formatEtimeSeconds(elapsedMs / 1_000L)
+            if (displayedUptime != nextText) displayedUptime = nextText
+            val waitMs = (1_000L - (elapsedMs % 1_000L)).coerceAtLeast(16L)
+            delay(waitMs)
+        }
+    }
+    val subtitle = if (running && displayedUptime.isNotBlank()) {
+        "Mihomo $coreVersion · 运行 $displayedUptime"
+    } else {
+        "Mihomo $coreVersion"
+    }
+    Text(
+        subtitle,
+        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable

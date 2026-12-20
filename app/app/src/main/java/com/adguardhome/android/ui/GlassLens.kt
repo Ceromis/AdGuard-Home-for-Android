@@ -127,10 +127,17 @@ private const val ICONS = """
 }
 """
 private const val BACKDROP = """
-    float2 src = p - shift;
+    float2 src = drop.xy + (p - drop.xy - shift) / (1.0 + 0.06 * press);
     half4 mid = image.eval(src);
     half4 warm = image.eval(src - split * 0.5);
     half4 cool = image.eval(src + split * 0.5);
-    return mix(base, half4(warm.r, mid.g, cool.b, mid.a), mask);
+    half3 rgb = half3(
+        mix(mid.r, warm.r, half(0.85)),
+        (warm.g + half(2.0) * mid.g + cool.g) * half(0.25),
+        mix(mid.b, cool.b, half(0.85))
+    );
+    half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
+    rgb = clamp(mix(half3(luma), rgb, half(1.12)), half3(0.0), half3(mid.a));
+    return mix(base, half4(rgb, mid.a), half(mask));
 }
 """
