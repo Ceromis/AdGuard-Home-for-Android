@@ -15,6 +15,7 @@
 # 基础路径配置
 # ------------------------------------------------------------------------------
 MODDIR=${0%/*}                                    # 模块根目录（脚本所在目录的父目录）
+export AGH_MODDIR=$MODDIR
 DATA_DIR=/data/adb/agh                           # 数据持久化目录，存放配置、日志、状态文件
 AGH_BIN=$MODDIR/system/bin/AdGuardHome            # AdGuard Home 二进制文件路径
 CTL=$MODDIR/system/bin/aghctl                     # 控制脚本路径，用于管理服务生命周期
@@ -58,14 +59,27 @@ portable_sleep() {
 # Hold one supervisor per boot. Do not inherit this fd in long-lived children.
 module_present() {
   [ -x "$CTL" ] && [ -x "$BRIDGE" ] && [ -x "$AGH_BIN" ] &&
-    [ ! -e "$MODDIR/.agh-uninstalling" ] && [ ! -e "$MODDIR/remove" ]
+    [ ! -e "$MODDIR/.agh-uninstalling" ] && [ ! -e "$MODDIR/remove" ] &&
+    [ ! -e /data/adb/modules/adguardhome/.agh-uninstalling ] &&
+    [ ! -e /data/adb/modules/adguardhome/remove ]
 }
 [ -f "$CTL" ] && [ -f "$BRIDGE" ] && [ -f "$AGH_BIN" ] || exit 1
 [ ! -e "$MODDIR/.agh-uninstalling" ] && [ ! -e "$MODDIR/remove" ] || exit 0
 mkdir -p "$DATA_DIR/work" || exit 1
 if command -v flock >/dev/null 2>&1; then
   exec 8>>"$DATA_DIR/work/supervisor.lock" || exit 1
-  flock -n 0 <&8 || exit 0
+  lock_try=0
+  while ! flock -n 0 <&8; do
+    owner=$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)
+    case "$owner" in ''|*[!0-9]*|0|1) owner= ;; esac
+    if [ -n "$owner" ] && [ "$owner" != "$$" ] && [ -r "/proc/$owner/cmdline" ] &&
+       tr '\000' ' ' < "/proc/$owner/cmdline" 2>/dev/null | grep -q 'service\.sh'; then
+      exit 0
+    fi
+    lock_try=$((lock_try + 1))
+    [ "$lock_try" -ge 15 ] && exit 0
+    portable_sleep 0.2
+  done
 else
   owner=$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)
   case "$owner" in ''|*[!0-9]*|0|1) ;; *)
@@ -85,6 +99,9 @@ fi
 # 初始化目录结构和权限
 # 创建必要的数据目录，并设置严格的安全权限（仅 root 可访问）
 # ------------------------------------------------------------------------------
+if [ "$MODDIR" != "$DATA_DIR/work/live" ]; then
+  rm -rf "$DATA_DIR/work/live" "$DATA_DIR/work/live.new" 2>/dev/null || :
+fi
 mkdir -p "$DATA_DIR" "$DATA_DIR/work" "$DATA_DIR/work/data/filters" "$DATA_DIR/logs"
 chmod 700 "$DATA_DIR" "$DATA_DIR/work" "$DATA_DIR/work/data" "$DATA_DIR/work/data/filters"
 chmod 755 "$AGH_BIN" "$CTL" "$BRIDGE" "$PROXY_CTL" "$MODDIR/system/bin/aghappclean"
@@ -218,19 +235,55 @@ bridge_owned() {
   local comm
   case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac
   [ "/proc/$1/exe" -ef "$BRIDGE" ] || return 1
+  [ -r "/proc/$1/comm" ] || return 1
   read -r comm < "/proc/$1/comm" 2>/dev/null && [ "$comm" = aghbridge ]
+}
+bridge_is_stale() {
+  local comm exe
+  case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+  [ -r "/proc/$1/comm" ] || return 1
+  read -r comm < "/proc/$1/comm" 2>/dev/null || return 1
+  [ "$comm" = aghbridge ] || return 1
+  exe=$(readlink "/proc/$1/exe" 2>/dev/null) || exe=
+  case "$exe" in
+    */aghbridge|*/aghbridge\ \(deleted\)) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+stop_stale_bridge() {
+  local pid=$1 i=0
+  bridge_is_stale "$pid" || return 1
+  bridge_log "terminating stale bridge pid=$pid before starting current bridge"
+  kill "$pid" 2>/dev/null || :
+  while [ "$i" -lt 15 ]; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    portable_sleep 0.2
+    i=$((i + 1))
+  done
+  if bridge_is_stale "$pid"; then
+    bridge_log "stale bridge pid=$pid did not exit; sending SIGKILL"
+    kill -9 "$pid" 2>/dev/null || :
+    portable_sleep 0.2
+  fi
+  ! kill -0 "$pid" 2>/dev/null
 }
 bridge_probe() {
   local live
   live=$("$BRIDGE" --probe 8>&- 2>/dev/null) || return 1
-  bridge_owned "$live" || return 1
-  if [ "$live" != "$1" ]; then
-    state_set bridge_pid "$live" || return 1
-    bridge_log "recovered listener pid=$live"
+  if bridge_owned "$live"; then
+    if [ "$live" != "$1" ]; then
+      state_set bridge_pid "$live" || return 1
+      bridge_log "recovered listener pid=$live"
+    fi
+    bridge_ticks=5
+    bridge_failures=0
+    bridge_backoff=0
+    return 0
   fi
-  bridge_ticks=5
-  bridge_failures=0
-  bridge_backoff=0
+  if bridge_is_stale "$live"; then
+    stop_stale_bridge "$live"
+  fi
+  return 1
 }
 stop_bridge() {
   local pid
@@ -269,14 +322,19 @@ start_bridge() {
       fi
     fi
   else
-    # Stale PID, supervisor restart or a state file lost during an upgrade.
+    # Stale PID, supervisor restart or an older bridge left running after a module update.
     bridge_probe "$pid" && return 0
+    if bridge_is_stale "$pid"; then
+      stop_stale_bridge "$pid"
+    fi
     bridge_log "listener missing or stale pid=$pid"
   fi
   module_present || return 1
-  "$BRIDGE" 8>&- >> "$DATA_DIR/logs/bridge.log" 2>&1 &
+  AGH_CTL="${CTL:-${AGH_CTL:-}}" AGH_MODDIR="${MODDIR:-${AGH_MODDIR:-}}" "$BRIDGE" 8>&- >> "$DATA_DIR/logs/bridge.log" 2>&1 &
   child=$!
   state_set bridge_pid "$child" || bridge_log "cannot persist pid=$child"
+  portable_sleep 0.5
+  bridge_probe "$(state_get bridge_pid 2>/dev/null)" && return 0
   portable_sleep 1
   bridge_probe "$(state_get bridge_pid 2>/dev/null)" && return 0
   bridge_ticks=0
@@ -307,8 +365,17 @@ cleanup_on_exit() {
   exit 0
 }
 
+handoff_on_usr1() {
+  trap - HUP INT TERM USR1
+  [ -n "$LOG_MAINT_PID" ] && kill "$LOG_MAINT_PID" 2>/dev/null
+  [ -n "$PROXY_WATCH_PID" ] && kill "$PROXY_WATCH_PID" 2>/dev/null
+  echo "$(portable_date '+%Y-%m-%d %H:%M:%S') service supervisor handed off to updated module" >> "$DATA_DIR/logs/service.log"
+  exit 0
+}
+
 # 注册退出清理函数
 trap cleanup_on_exit HUP INT TERM
+trap handoff_on_usr1 USR1
 
 # ==============================================================================
 # 启动后台子进程

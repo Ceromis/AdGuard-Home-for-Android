@@ -8,7 +8,11 @@
 
 DATA_DIR=/data/adb/agh
 CONFIG=$DATA_DIR/AdGuardHome.yaml
-CTL=/data/adb/modules/adguardhome/system/bin/aghctl
+if [ -x "$DATA_DIR/work/live/system/bin/aghctl" ]; then
+  CTL=$DATA_DIR/work/live/system/bin/aghctl
+else
+  CTL=/data/adb/modules/adguardhome/system/bin/aghctl
+fi
 LOG=$DATA_DIR/logs/action.log
 AM=/system/bin/am
 CMD=/system/bin/cmd

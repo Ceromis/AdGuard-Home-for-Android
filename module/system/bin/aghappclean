@@ -4,7 +4,13 @@
 # advertising resources while the module is active.  File locks are excluded.
 DATA_DIR=${AGH_DATA_DIR:-/data/adb/agh}
 STATE_FILE=$DATA_DIR/adgyaml
-AGH_STATE_LIB=${AGH_STATE_LIB:-/data/adb/modules/adguardhome/system/bin/aghstate}
+if [ -z "$AGH_STATE_LIB" ]; then
+  if [ -r "${0%/*}/aghstate" ]; then
+    AGH_STATE_LIB=${0%/*}/aghstate
+  else
+    AGH_STATE_LIB=/data/adb/modules/adguardhome/system/bin/aghstate
+  fi
+fi
 [ -r "$AGH_STATE_LIB" ] || AGH_STATE_LIB=${0%/*}/aghstate
 AGH_STATE_LIB_ALT=${0%/*}/../system/bin/aghstate
 [ -r "$AGH_STATE_LIB" ] || AGH_STATE_LIB=$AGH_STATE_LIB_ALT

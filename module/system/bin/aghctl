@@ -23,6 +23,7 @@
 
 # --- 基础路径 ---
 MODDIR=${AGH_MODDIR:-${0%/*}/../..}                          # 模块根目录
+export AGH_MODDIR=$MODDIR
 DATA_DIR=${AGH_DATA_DIR:-/data/adb/agh}                       # 数据持久化目录
 CONFIG=$DATA_DIR/AdGuardHome.yaml                              # AdGuard Home 配置文件
 TEMPLATE_CONFIG=$MODDIR/AdGuardHome.yaml                       # 模块内置模板配置(规则来源)
@@ -1934,6 +1935,7 @@ case "$1" in
   proxy-subscription-set) proxy_control subscription-set "$2" ;;
   proxy-subscription-apply) proxy_control subscription-apply "$2" ;;
   proxy-subscription-delete) proxy_control subscription-delete ;;
+  module-version) sed -n 's/^versionCode=//p' "$MODDIR/module.prop" | tr -d '\r' ;;
   plugin-version) [ "$(plugin_status)" = ready ] && sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' "$BOX_DIR/plugin.json" ;;
   plugin-status) plugin_status ;;
   plugin-install|plugin-remove) . "$MODDIR/system/bin/aghplugins" || exit 1; plugin_action "$1" ;;

@@ -11,8 +11,15 @@ import java.security.spec.X509EncodedKeySpec
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
-class TunManifest private constructor(val raw: String, val version: String, val file: String,
-                                      val size: Long, val hash: String) {
+class TunManifest private constructor(
+    val raw: String,
+    val version: String,
+    val file: String,
+    val size: Long,
+    val hash: String,
+    val core: String,
+    val minModuleVersionCode: Int,
+) {
     fun newerThan(other: String): Boolean {
         val a = version.split(".").map { it.toInt() }
         val b = other.split(".").map { it.toIntOrNull() ?: return false }
@@ -52,13 +59,14 @@ class TunManifest private constructor(val raw: String, val version: String, val 
             verifier.update(payload.toByteArray())
             require(verifier.verify(Base64.decode(json.getString("signature"), Base64.DEFAULT))) { "插件清单签名无效" }
             require(json.getString("id") == "tun" && json.getInt("api") == 1 && json.getString("abi") == "arm64-v8a")
-            require(module >= json.getInt("minModuleVersionCode")) { "请先升级主模块" }
+            val minModule = json.getInt("minModuleVersionCode")
+            require(module >= minModule) { "需要主模块版本码 ≥ $minModule，请先更新主模块" }
             val version = json.getString("version")
             val file = json.getString("file")
             val size = json.getLong("size")
             require(version.matches(Regex("[0-9]{1,5}(\\.[0-9]{1,5}){2}")) && file == "AGH-Mihomo-$version-arm64.zip")
             require(size in 1L..48L * 1024 * 1024)
-            return TunManifest(raw, version, file, size, json.getString("sha256"))
+            return TunManifest(raw, version, file, size, json.getString("sha256"), json.optString("core", ""), minModule)
         }
 
         fun fetch(): TunManifest {

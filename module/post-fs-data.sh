@@ -19,8 +19,12 @@ DATA_DIR=/data/adb/agh                                        # 数据目录
 # 创建日志目录
 mkdir -p "$DATA_DIR/logs"
 
+# 清理上次未重启热更新留下的临时运行副本，开机后统一由正式模块目录接管
+rm -rf "$DATA_DIR/work/live" "$DATA_DIR/work/live.new" 2>/dev/null || :
+
 # 设置所有二进制文件的可执行权限
 # 确保 service.sh 启动时这些文件可以正常执行
+chmod 755 "$MODDIR"/system/bin/* 2>/dev/null || \
 chmod 755 "$MODDIR/system/bin/AdGuardHome" \
           "$MODDIR/system/bin/aghctl" \
           "$MODDIR/system/bin/aghbridge" \

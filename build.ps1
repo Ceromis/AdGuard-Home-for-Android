@@ -107,6 +107,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Resolver compile failed' }
 & (Join-Path $sdkRoot 'build-tools\37.0.0\d8.bat') --min-api 24 --lib $androidJar --output $resolverJar (Join-Path $resolverBuild 'com\adguardhome\android\DnsSetter.class')
 if ($LASTEXITCODE -ne 0) { throw 'Resolver dex build failed' }
 
+# Standalone plugin manifest verifier classpath, independent of bundled/installed manager APK.
+$verifierBuild = Join-Path $projectRoot 'dist\verifier-classes'
+$verifierJar = Join-Path $projectRoot 'module\system\etc\agh-tun-verify.jar'
+if (Test-Path -LiteralPath $verifierBuild) { Remove-Item -LiteralPath $verifierBuild -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $verifierBuild,(Split-Path $verifierJar) | Out-Null
+& (Join-Path $env:JAVA_HOME 'bin\javac.exe') --release 8 -encoding UTF-8 -classpath $androidJar -d $verifierBuild (Join-Path $appRoot 'app\src\main\java\com\adguardhome\android\TunManifestVerifier.java')
+if ($LASTEXITCODE -ne 0) { throw 'Plugin verifier compile failed' }
+$verifierClasses = Get-ChildItem (Join-Path $verifierBuild 'com\adguardhome\android') -Filter 'TunManifestVerifier*.class' | Select-Object -ExpandProperty FullName
+& (Join-Path $sdkRoot 'build-tools\37.0.0\d8.bat') --min-api 24 --lib $androidJar --output $verifierJar $verifierClasses
+if ($LASTEXITCODE -ne 0) { throw 'Plugin verifier dex build failed' }
+
 Push-Location $appRoot
 try {
     if (Test-Path -LiteralPath $gradle) {
@@ -167,7 +178,7 @@ Copy-Item (Join-Path $module 'module.prop') $propPatch -Force
 
 $modVersion = (Get-Content -LiteralPath (Join-Path $module 'module.prop') -Encoding UTF8 |
     Where-Object { $_ -match '^version=' } | Select-Object -First 1) -replace '^version=', ''
-if (-not $modVersion) { $modVersion = '1.2.10-beta7' }
+if (-not $modVersion) { $modVersion = '1.2.10-beta8' }
 $zipPath = Join-Path $dist ("AdGuardHome-Android-v$modVersion.zip")
 & python $pyScriptPath $module $zipPath $distApk $propPatch
 if ($LASTEXITCODE -ne 0) { throw 'Module ZIP build failed.' }

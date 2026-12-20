@@ -67,6 +67,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -87,6 +88,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.time.Instant
@@ -263,6 +265,8 @@ fun AdGuardManager() {
     var pluginStates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var pluginRefresh by remember { mutableIntStateOf(0) }
     var pluginReady by remember { mutableStateOf(false) }
+    var pluginUpdateVersion by remember { mutableStateOf<String?>(null) }
+    var pluginCatalogChecked by remember { mutableStateOf(false) }
     val pages by remember { derivedStateOf {
         MainPage.entries.filter { it != MainPage.PROXY || pluginReady }
     } }
@@ -284,6 +288,29 @@ fun AdGuardManager() {
             if (previous == MainPage.SETTINGS || previous == MainPage.PROXY)
                 pager.requestScrollToPage(pages.lastIndex)
         }
+    }
+    LaunchedEffect(pluginStates["tun"], pluginRefresh) {
+        if (pluginStates["tun"] != "ready") {
+            pluginUpdateVersion = null
+            return@LaunchedEffect
+        }
+        val cache = java.io.File(context.filesDir, "tun-catalog.json")
+        val shouldFetch = !pluginCatalogChecked
+        val update = withContext(Dispatchers.IO) {
+            val installedVer = runCatching {
+                requireControlSuccess(ModuleControlClient().execute("plugin-version")).output.trim()
+            }.getOrDefault("")
+            if (installedVer.isBlank()) return@withContext null
+            val manifest = if (shouldFetch) {
+                runCatching { TunManifest.fetch().also { cache.writeText(it.raw) } }.getOrNull()
+                    ?: runCatching { TunManifest.parse(cache.readText(), Int.MAX_VALUE) }.getOrNull()
+            } else {
+                runCatching { TunManifest.parse(cache.readText(), Int.MAX_VALUE) }.getOrNull()
+            }
+            manifest?.takeIf { it.newerThan(installedVer) }?.version
+        }
+        if (shouldFetch) pluginCatalogChecked = true
+        pluginUpdateVersion = update
     }
     val scope = rememberCoroutineScope()
     val primaryPageDepth by animateFloatAsState(
@@ -363,6 +390,7 @@ fun AdGuardManager() {
                             { subPage = SubPage.ABOUT },
                             { subPage = SubPage.LIVE_ISLAND },
                             openAi = if (extensionsEnabled) ({ subPage = SubPage.AI }) else null,
+                            pluginUpdateVersion = pluginUpdateVersion,
                         )
                     }
                 }
@@ -1626,12 +1654,16 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
     var generation by remember { mutableIntStateOf(0) }
     var latest by remember { mutableStateOf<TunManifest?>(null) }
     var installed by remember { mutableStateOf("") }
+    var moduleVersionCode by remember { mutableStateOf<Int?>(null) }
     var catalogError by remember { mutableStateOf<String?>(null) }
     val cache = remember { java.io.File(context.filesDir, "tun-catalog.json") }
     LaunchedEffect(generation, states["tun"]) {
         installed = if (states["tun"] == "ready") withContext(Dispatchers.IO) {
             runCatching { requireControlSuccess(ModuleControlClient().execute("plugin-version")).output.trim() }.getOrDefault("")
         } else ""
+        moduleVersionCode = withContext(Dispatchers.IO) {
+            runCatching { requireControlSuccess(ModuleControlClient().execute("module-version")).output.trim().toIntOrNull() }.getOrNull()
+        }
         val fetched = withContext(Dispatchers.IO) {
             runCatching { TunManifest.fetch().also { cache.writeText(it.raw) } }
         }
@@ -1647,6 +1679,7 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
     }
     fun change(entry: StorePlugin, remove: Boolean = false, uri: Uri? = null) {
         if (busy) return
+        val isUpgrade = !remove && states[entry.id] == "ready"
         working = entry.id
         progress = 0
         var message = "操作失败"
@@ -1659,6 +1692,10 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                     } else {
                         val manifest = if (uri == null) TunManifest.fetch().also { cache.writeText(it.raw) }
                             else latest ?: throw IOException("请先联网获取签名清单")
+                        val currentModule = moduleVersionCode
+                        if (currentModule != null && currentModule < manifest.minModuleVersionCode) {
+                            throw IOException("需要主模块版本码 ≥ ${manifest.minModuleVersionCode}，请先更新主模块")
+                        }
                         val proof = java.io.File(context.filesDir, "agh-tun.json")
                         val archive = java.io.File(context.filesDir, "agh-${entry.id}.zip")
                         val conn = if (uri != null) null else java.net.URL(
@@ -1698,9 +1735,17 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                     }
                 }
                 generation++
-                message = if (remove) "已移除插件及全部插件数据" else "${entry.name} 安装完成"
+                message = when {
+                    remove -> "已移除插件及全部插件数据"
+                    isUpgrade -> "${entry.name} 更新完成"
+                    else -> "${entry.name} 安装完成"
+                }
             } catch (e: IOException) {
                 message = e.message ?: "操作失败"
+            } catch (e: IllegalArgumentException) {
+                message = e.message ?: "插件校验失败"
+            } catch (e: JSONException) {
+                message = "插件清单格式异常，请刷新重试"
             } catch (e: SecurityException) {
                 message = "无法读取插件包，请重新选择"
             } finally {
@@ -1743,6 +1788,9 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
             val state = states[entry.id]
             val residual = state == "residual"
             val tint = MaterialTheme.colorScheme.primary
+            val updateAvailable = state == "ready" && installed.isNotBlank() && latest?.newerThan(installed) == true
+            val currentModule = moduleVersionCode
+            val needsModuleUpgrade = latest != null && currentModule != null && currentModule < latest!!.minModuleVersionCode
             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1759,12 +1807,19 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                                 Text(if (residual) "清理残留" else "卸载", color = MaterialTheme.colorScheme.error)
                             }
                         } else {
-                            Button(enabled = !busy && state == "missing", onClick = { change(entry) }) { Text("安装") }
+                            Button(enabled = !busy && state == "missing" && !needsModuleUpgrade, onClick = { change(entry) }) { Text("安装") }
                         }
                     }
                     Text(entry.description, style = MaterialTheme.typography.bodyMedium)
-                    if (state == "ready" && installed.isNotBlank() && latest?.newerThan(installed) == true) {
-                        Button(enabled = !busy, onClick = { change(entry) }) { Text("更新插件 · 保留订阅与设置") }
+                    if (needsModuleUpgrade) {
+                        Text(
+                            "云端 v${latest!!.version} 需要主模块版本码 ≥ ${latest!!.minModuleVersionCode}（当前 $currentModule），请先更新主模块",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (updateAvailable) {
+                        Button(enabled = !busy && !needsModuleUpgrade, onClick = { change(entry) }) { Text("更新插件 · 保留订阅与设置") }
                     }
                     if (working == entry.id) {
                         if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
@@ -1778,13 +1833,15 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                         "missing" -> "可供安装"
                         else -> "正在检测…"
                     }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (state == "missing" || residual) {
+                    if (state == "missing" || residual || state == "ready") {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (residual) TextButton(enabled = !busy, onClick = { change(entry) }) { Text("重新安装") }
-                            TextButton(enabled = !busy, onClick = {
-                                localId = entry.id
-                                picker.launch(arrayOf("*/*"))
-                            }) { Text("本地安装") }
+                            if (residual) TextButton(enabled = !busy && !needsModuleUpgrade, onClick = { change(entry) }) { Text("重新安装") }
+                            if (state == "missing" || residual || updateAvailable) {
+                                TextButton(enabled = !busy && !needsModuleUpgrade, onClick = {
+                                    localId = entry.id
+                                    picker.launch(arrayOf("*/*"))
+                                }) { Text(if (updateAvailable) "本地更新" else "本地安装") }
+                            }
                             Spacer(Modifier.weight(1f))
                             TextButton(onClick = {
                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Ceromis/AdGuard-Home-for-Android/tree/main/${entry.id}"))) }
@@ -1799,7 +1856,7 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
 }
 
 @Composable
-private fun SettingsPage(openPlugins: () -> Unit, openProxy: () -> Unit, openTheme: () -> Unit, openDns: () -> Unit, openRules: () -> Unit, openAbout: () -> Unit, openLiveIsland: () -> Unit, openAi: (() -> Unit)?) {
+private fun SettingsPage(openPlugins: () -> Unit, openProxy: () -> Unit, openTheme: () -> Unit, openDns: () -> Unit, openRules: () -> Unit, openAbout: () -> Unit, openLiveIsland: () -> Unit, openAi: (() -> Unit)?, pluginUpdateVersion: String? = null) {
     val context = LocalContext.current; val theme = LocalThemeSettings.current; val api = remember { ApiClient.getInstance() }; val control = remember { ModuleControlClient() }
     val scope = rememberCoroutineScope(); var message by remember { mutableStateOf<String?>(null) }; var taskFailed by remember { mutableStateOf(false) }; var busy by remember { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<ConfirmKind?>(null) }
@@ -1845,6 +1902,7 @@ private fun SettingsPage(openPlugins: () -> Unit, openProxy: () -> Unit, openThe
             requestRecover = { if (!busy) confirmAction = ConfirmKind.RECOVER },
             message = message,
             busy = busy,
+            pluginUpdateVersion = pluginUpdateVersion,
         )
     } else {
         PageList {
@@ -1852,7 +1910,14 @@ private fun SettingsPage(openPlugins: () -> Unit, openProxy: () -> Unit, openThe
         item { EntryCard("核心管理", "打开 AdGuard Home 自带的完整管理界面。") {
             context.startActivity(Intent(context, CoreConsoleActivity::class.java))
         } }
-        item { EntryCard("插件市场", "浏览、安装和卸载插件。", openPlugins) }
+        item {
+            EntryCard(
+                title = "插件市场",
+                text = if (pluginUpdateVersion != null) "发现新版本 v$pluginUpdateVersion，点击查看并更新。" else "浏览、安装和卸载插件。",
+                badge = pluginUpdateVersion?.let { "有更新 v$it" },
+                action = openPlugins,
+            )
+        }
         item { EntryCard("订阅兼容", "管理多个代理订阅链接，支持单条编辑和删除。", openProxy) }
         item { EntryCard("主题", "混合、Miuix 与 Material，支持暗色和自定义配色。", openTheme) }
         item { EntryCard("灵动岛", "ColorOS / 澎湃 OS 顶部胶囊，实时显示过滤状态。", openLiveIsland) }
@@ -2015,6 +2080,7 @@ private fun MiuixSettingsContent(
     requestRecover: () -> Unit,
     message: String?,
     busy: Boolean,
+    pluginUpdateVersion: String? = null,
 ) {
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 12.dp),
@@ -2037,8 +2103,23 @@ private fun MiuixSettingsContent(
                     onClick = openCore,
                 )
                 ArrowPreference(
-                    title = "插件市场", summary = "浏览、安装和卸载插件",
+                    title = "插件市场",
+                    summary = if (pluginUpdateVersion != null) "发现新版本 v$pluginUpdateVersion，点击查看更新" else "浏览、安装和卸载插件",
                     startAction = { MiuixIcon(Icons.Rounded.Extension, null, Modifier.padding(end = 6.dp)) },
+                    endActions = {
+                        pluginUpdateVersion?.let { ver ->
+                            MiuixText(
+                                text = "有更新 v$ver",
+                                color = MiuixTheme.colorScheme.primary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.12f), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    },
                     onClick = openPlugins,
                 )
                 ArrowPreference(
@@ -2790,7 +2871,29 @@ private fun MiuixCard(
 
 @Composable private fun StatCard(label: String, value: String, modifier: Modifier = Modifier) = Card(modifier, colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surface))) { Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) { Text(value, style = MaterialTheme.typography.titleLarge); Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp) } }
 @Composable private fun ManagerCard(title: String, text: String = "", content: (@Composable () -> Unit)? = null) = Card(colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); if (text.isNotEmpty()) Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant); content?.invoke() } }
-@Composable private fun EntryCard(title: String, text: String, action: () -> Unit) = ManagerCard(title, text) { TextButton(onClick = action) { Text("打开"); Icon(Icons.Rounded.ChevronRight, null) } }
+@Composable private fun EntryCard(title: String, text: String, action: () -> Unit) =
+    EntryCard(title, text, null, action)
+
+@Composable private fun EntryCard(title: String, text: String, badge: String?, action: () -> Unit) =
+    Card(colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                if (badge != null) {
+                    Text(
+                        badge,
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (text.isNotEmpty()) Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = action) { Text("打开"); Icon(Icons.Rounded.ChevronRight, null) }
+        }
+    }
 @Composable private fun SwitchCard(title: String, text: String, checked: Boolean, enabled: Boolean = true, onChecked: (Boolean) -> Unit) = ManagerCard(title) { Row(verticalAlignment = Alignment.CenterVertically) { Text(text, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant); Switch(checked, onChecked, enabled = enabled) } }
 @Composable private fun ErrorText(text: String) = Text(text, color = MaterialTheme.colorScheme.error)
 @Composable private fun OperationMessage(text: String, failed: Boolean) = Surface(

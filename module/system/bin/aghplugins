@@ -1,5 +1,47 @@
 #!/system/bin/sh
 # Invoked by aghctl with its control lock held. Verify signed catalog data in the root-owned staging directory.
+verify_plugin_manifest() {
+  local app_proc helper main_class pkg rc err_file=$stage/verify.err
+  if [ -x /system/bin/app_process64 ]; then
+    app_proc=/system/bin/app_process64
+  elif [ -x /system/bin/app_process ]; then
+    app_proc=/system/bin/app_process
+  else
+    echo "missing app_process" > "$err_file"
+    return 1
+  fi
+  if [ -r "$MODDIR/system/etc/agh-tun-verify.jar" ]; then
+    helper=$MODDIR/system/etc/agh-tun-verify.jar
+    main_class=com.adguardhome.android.TunManifestVerifier
+  elif [ -r "$MODDIR/system/etc/agh-dns-helper.apk" ]; then
+    helper=$MODDIR/system/etc/agh-dns-helper.apk
+    main_class=com.adguardhome.android.TunManifest
+  else
+    helper=
+    for pkg in com.adguardhome.android.standard com.adguardhome.android; do
+      helper=$(pm path "$pkg" 2>/dev/null | sed -n 's/^package://p' | sed -n '1p')
+      [ -n "$helper" ] && [ -r "$helper" ] && break
+      helper=
+    done
+    main_class=com.adguardhome.android.TunManifest
+  fi
+  if [ -z "$helper" ] || [ ! -r "$helper" ]; then
+    echo "missing plugin verifier classpath" > "$err_file"
+    return 1
+  fi
+  CLASSPATH="$helper" "$app_proc" /system/bin "$main_class" "$@" > "$stage/version" 2> "$err_file"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    mkdir -p "$DATA_DIR/logs" 2>/dev/null || :
+    {
+      echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo now) plugin-install verify failed rc=$rc helper=$helper class=$main_class"
+      cat "$err_file" 2>/dev/null
+    } >> "$DATA_DIR/logs/plugin-install.log" 2>/dev/null || :
+    return "$rc"
+  fi
+  return 0
+}
+
 plugin_action() (
   umask 077
   base=$DATA_DIR/plugins
@@ -50,17 +92,30 @@ plugin_action() (
   proof=${src%.zip}.json
   [ -f "$proof" ] && [ ! -L "$proof" ] || { echo "缺少签名清单"; exit 1; }
   dd if="$proof" of="$stage/manifest.json" bs=8193 count=1 2>/dev/null || exit 1
-  version=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop")
+  version=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" | tr -d '\r')
   set -- "$stage/manifest.json" "$stage/plugin.zip" "$version"
   [ -z "$installed" ] || set -- "$@" "$installed"
-  CLASSPATH="$MODDIR/system/etc/agh-dns-helper.apk" /system/bin/app_process /system/bin com.adguardhome.android.TunManifest "$@" > "$stage/version" 2>/dev/null ||
-    { echo "插件签名、版本或兼容性校验失败，请刷新市场或更新主模块"; exit 1; }
+  if ! verify_plugin_manifest "$@"; then
+    reason=$(sed -n 's/^AGH_VERIFY_ERR://p' "$stage/verify.err" 2>/dev/null | head -n 1 | tr -d '\r')
+    if [ -n "$reason" ]; then
+      echo "$reason"
+    else
+      echo "插件签名、版本或兼容性校验失败，请刷新市场或更新主模块"
+    fi
+    exit 1
+  fi
+  verified=$(tr -d '\r' < "$stage/version" | awk 'NF { line = $0 } END { print line }')
+  [ -n "$verified" ] || { echo "插件签名、版本或兼容性校验失败，请刷新市场或更新主模块"; exit 1; }
   if command -v unzip >/dev/null 2>&1; then
-    unzip -oq "$stage/plugin.zip" -d "$stage/content" || exit 1
+    unzip -oq "$stage/plugin.zip" -d "$stage/content" || { echo "插件解压失败"; exit 1; }
   elif [ -x /data/adb/magisk/busybox ]; then
-    /data/adb/magisk/busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || exit 1
+    /data/adb/magisk/busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || { echo "插件解压失败"; exit 1; }
   elif [ -x /data/adb/ksu/bin/busybox ]; then
-    /data/adb/ksu/bin/busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || exit 1
+    /data/adb/ksu/bin/busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || { echo "插件解压失败"; exit 1; }
+  elif [ -x /data/adb/ap/bin/busybox ]; then
+    /data/adb/ap/bin/busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || { echo "插件解压失败"; exit 1; }
+  elif command -v busybox >/dev/null 2>&1; then
+    busybox unzip -oq "$stage/plugin.zip" -d "$stage/content" || { echo "插件解压失败"; exit 1; }
   else
     echo "缺少 unzip 解压工具"; exit 1
   fi
@@ -70,7 +125,7 @@ plugin_action() (
   [ -s "$stage/content/proxy/config.yaml" ] && [ -f "$stage/content/agh-api-1" ] || exit 1
   "$stage/content/bin/mihomo" -v >/dev/null || { echo "Mihomo 无法在当前设备运行"; exit 1; }
   declared=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' "$stage/content/plugin.json")
-  [ -n "$declared" ] && [ "$declared" = "$(cat "$stage/version")" ] || { echo "插件版本不一致"; exit 1; }
+  [ -n "$declared" ] && [ "$declared" = "$verified" ] || { echo "插件版本不一致"; exit 1; }
   sh "$MODDIR/system/bin/aghtun" "$stage/content" "$DATA_DIR" ||
     { echo "代理配置验证失败，已保留原配置"; exit 1; }
   resume=0

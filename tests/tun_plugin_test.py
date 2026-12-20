@@ -6,7 +6,12 @@ root = Path(__file__).resolve().parents[1]
 dist = root / "dist"
 manifest = json.loads((root / "plugin/manifest.json").read_text())
 plugin = dist / manifest["file"]
-main = dist / "AdGuardHome-Android-v1.2.10-beta6.zip"
+mod_version = next(
+    line.split("=", 1)[1].strip()
+    for line in (root / "module/module.prop").read_text(encoding="utf-8").splitlines()
+    if line.startswith("version=")
+)
+main = dist / f"AdGuardHome-Android-v{mod_version}.zip"
 digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
 with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
     for package in (m, z):
@@ -22,8 +27,11 @@ with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
     assert {"bin/aghbox", "bin/mihomo", "bin/aghrun", "proxy/config.yaml", "plugin.json"} <= set(z.namelist())
     assert not any(n.startswith("/") or ".." in n.split("/") for n in z.namelist())
     assert m.read("system/bin/aghplugins") == (root/"module/system/bin/aghplugins").read_bytes()
+    assert "system/etc/agh-tun-verify.jar" in m.namelist()
     assert "plugin-install" in m.read("system/bin/aghctl").decode()
+    assert "module-version" in m.read("system/bin/aghctl").decode()
     assert b"plugin-install" in m.read("system/bin/aghbridge")
+    assert b"module-version" in m.read("system/bin/aghbridge")
     print("Verified main and plugin", main.stat().st_size, plugin.stat().st_size, digest)
     sh = os.getenv("TEST_SH") or shutil.which("sh")
     if not sh:
@@ -43,7 +51,7 @@ with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
         body = body.replace('"$BOX_CTL" stop', 'sh ./mock-stop')
         (work/"mock-stop").write_bytes(b'test ! -f data/fail || exit 1\nrm -f data/proxy/run/desired\n')
         # Substitute only the Android app_process verifier in this desktop test.
-        body = body.replace('/system/bin/app_process /system/bin com.adguardhome.android.TunManifest', 'mock_verify')
+        body = body.replace('if ! verify_plugin_manifest "$@"; then', 'if ! mock_verify "$@" > "$stage/version" 2> "$stage/verify.err"; then')
         body = body.replace('status=$("$BOX_CTL" status)', 'status=running=0')
         (work/"install").write_bytes(body.encode())
         (work/"state").write_bytes(m.read("system/bin/aghstate"))
@@ -52,7 +60,7 @@ with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
             for file in ("state","install"):
                 f=work/file
                 f.write_bytes(f.read_bytes().replace(b"[ -x ", b"[ -f "))
-        for script in ("system/bin/aghctl","system/bin/aghtun","system/bin/aghguard","system/bin/aghplugins","service.sh","customize.sh","uninstall.sh"):
+        for script in ("system/bin/aghctl","system/bin/aghtun","system/bin/aghguard","system/bin/aghplugins","system/bin/aghappclean","service.sh","customize.sh","post-fs-data.sh","action.sh","uninstall.sh"):
             subprocess.run([sh,"-n"],input=m.read(script),check=True)
         subprocess.run([sh,"-n"],input=z.read("bin/aghbox"),check=True)
         script = """

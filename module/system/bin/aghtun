@@ -36,6 +36,10 @@ if ! grep -q '^  agh_migrate_feeds$' "$ctl"; then
   ' "$ctl" > "$ctl.new" && sh -n "$ctl.new" &&
     chmod 700 "$ctl.new" && mv -f "$ctl.new" "$ctl" || exit 1
 fi
+if grep -q '^MODDIR=/data/adb/modules/adguardhome$' "$ctl"; then
+  sed 's|^MODDIR=/data/adb/modules/adguardhome$|MODDIR=${AGH_MODDIR:-/data/adb/modules/adguardhome}|' "$ctl" > "$ctl.new" &&
+    sh -n "$ctl.new" && chmod 700 "$ctl.new" && mv -f "$ctl.new" "$ctl" || exit 1
+fi
 simplify_profile() {
   local config=$1 work=$2 tmp=$1.manual.$$
   [ -f "$config" ] && [ ! -L "$config" ] || return 0
