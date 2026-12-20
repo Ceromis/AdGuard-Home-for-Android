@@ -8,6 +8,13 @@ import android.util.Base64
 import android.widget.Toast
 import com.adguardhome.android.TunManifest
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -122,7 +129,6 @@ private data class QueryEntry(val domain: String, val type: String, val client: 
 private enum class FilterList(val label: String, val key: String, val whitelist: Boolean) {
     BLOCK("拦截列表", "filters", false),
     ALLOW("允许列表", "whitelist_filters", true),
-    APPS("应用白名单", "apps", false),
 }
 
 private data class FilterEntry(val name: String, val url: String, val rules: Int, val enabled: Boolean, val id: Long = 0)
@@ -200,7 +206,7 @@ private enum class MainPage(val label: String, val icon: ImageVector) {
     FILTERS("过滤", Icons.Rounded.FilterAlt), PROXY("代理", Icons.Rounded.NearMe),
     SETTINGS("设置", Icons.Rounded.Settings)
 }
-private enum class SubPage { NONE, PLUGINS, PROXY, THEME, DNS, RULES, ABOUT, LIVE_ISLAND, AI }
+private enum class SubPage { NONE, APPS, PLUGINS, PROXY, THEME, DNS, RULES, ABOUT, LIVE_ISLAND, AI }
 private enum class ConfirmKind { UPDATE_FILTERS, CLEAR_CACHE, CLEAR_LOGS, RESTART, RECOVER }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -217,6 +223,7 @@ fun AdGuardManager() {
         prefs.edit().putBoolean("extensions_enabled", true).apply()
         Toast.makeText(context, "扩展测试功能已激活", Toast.LENGTH_SHORT).show()
     }
+    val whitelist = remember { AppSelectionStore(context.applicationContext) }
     var subPage by remember { mutableStateOf(SubPage.NONE) }
     var renderedSubPage by remember { mutableStateOf(SubPage.NONE) }
     var backProgress by remember { mutableFloatStateOf(0f) }
@@ -344,7 +351,7 @@ fun AdGuardManager() {
                 }
             }) {
                 when (pages[index]) {
-                    MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage(resumed && pager.settledPage == index, pluginReady) }
+                    MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage(resumed && pager.settledPage == index, pluginReady) { subPage = SubPage.APPS } }
                     MainPage.LOG -> ManagerPageScaffold("查询") { QueryLogPage(pager.settledPage == index) }
                     MainPage.FILTERS -> ManagerPageScaffold("过滤") { FiltersPage(pager.settledPage == index) }
                     MainPage.PROXY -> ManagerPageScaffold("代理") { ProxyTabPage(resumed && pager.settledPage == index) }
@@ -399,9 +406,9 @@ fun AdGuardManager() {
                     .background(MaterialTheme.colorScheme.background)
             ) {
             ThemeBackground()
-            val title = when (renderedSubPage) { SubPage.PLUGINS -> "插件市场"; SubPage.PROXY -> "订阅兼容"; SubPage.THEME -> "主题设置"; SubPage.DNS -> "系统 DNS"; SubPage.RULES -> "自定义规则"; SubPage.ABOUT -> "关于"; SubPage.LIVE_ISLAND -> "灵动岛"; SubPage.AI -> "AI 引擎"; else -> "" }
+            val title = when (renderedSubPage) { SubPage.APPS -> "应用白名单"; SubPage.PLUGINS -> "插件市场"; SubPage.PROXY -> "订阅兼容"; SubPage.THEME -> "主题设置"; SubPage.DNS -> "系统 DNS"; SubPage.RULES -> "自定义规则"; SubPage.ABOUT -> "关于"; SubPage.LIVE_ISLAND -> "灵动岛"; SubPage.AI -> "AI 引擎"; else -> "" }
             ManagerPageScaffold(title, { subPage = SubPage.NONE }) {
-                when (renderedSubPage) { SubPage.PLUGINS -> PluginsPage(pluginStates) { pluginRefresh++ }; SubPage.PROXY -> ProxySubscriptions(); SubPage.THEME -> ThemePage(); SubPage.DNS -> DnsPage(); SubPage.RULES -> CustomRulesPage(); SubPage.ABOUT -> AboutPage(if (extensionsEnabled) null else ::activateExtensions); SubPage.LIVE_ISLAND -> LiveIslandSettingsPage(); SubPage.AI -> AiPage(); else -> Unit }
+                when (renderedSubPage) { SubPage.APPS -> ApplicationAllowList(whitelist); SubPage.PLUGINS -> PluginsPage(pluginStates) { pluginRefresh++ }; SubPage.PROXY -> ProxySubscriptions(); SubPage.THEME -> ThemePage(); SubPage.DNS -> DnsPage(); SubPage.RULES -> CustomRulesPage(); SubPage.ABOUT -> AboutPage(if (extensionsEnabled) null else ::activateExtensions); SubPage.LIVE_ISLAND -> LiveIslandSettingsPage(); SubPage.AI -> AiPage(); else -> Unit }
             }
             }
         }
@@ -564,7 +571,7 @@ private fun ManagerBottomBar(pages: List<MainPage>, page: MainPage, onPage: (Mai
 }
 
 @Composable
-private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
+private fun OverviewPage(active: Boolean, pluginReady: Boolean, openApps: () -> Unit) {
     val context = LocalContext.current
     val api = remember { ApiClient.getInstance() }
     val control = remember { ModuleControlClient() }
@@ -575,9 +582,9 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
     var message by remember { mutableStateOf("正在连接模块") }
     var busy by remember { mutableStateOf(false) }
     var customPauseDialog by remember { mutableStateOf(false) }
-    var customPauseHours by remember { mutableStateOf("0") }
-    var customPauseMinutes by remember { mutableStateOf("30") }
-    var customPauseSeconds by remember { mutableStateOf("0") }
+    var customPauseHours by rememberSaveable { mutableIntStateOf(0) }
+    var customPauseMinutes by rememberSaveable { mutableIntStateOf(30) }
+    var customPauseSeconds by rememberSaveable { mutableIntStateOf(0) }
     var customPauseError by remember { mutableStateOf<String?>(null) }
     var pauseUntil by remember { mutableLongStateOf(statePrefs.getLong("pause_until", 0L)) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -748,9 +755,9 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val miui = theme.style == UiStyle.MIUIX
             ServiceActions(if (pluginReady) "广告拦截" else "", dashboard.running.takeIf { dashboard.link == LinkState.READY },
-                miui, busy, proxyBusy) { moduleAction(it) }
-            if (pluginReady) ServiceActions("代理", proxyRunning, miui, proxyBusy, busy) { action ->
-                if (!busy && !proxyBusy) scope.launch {
+                miui, busy) { moduleAction(it) }
+            if (pluginReady) ServiceActions("代理", proxyRunning, miui, proxyBusy) { action ->
+                if (!proxyBusy) scope.launch {
                     proxyBusy = true
                     try {
                         val result = withContext(Dispatchers.IO) {
@@ -769,6 +776,7 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
             message = message,
             protectionStatus = protectionStatus,
             controls = controls,
+            openApps = openApps,
             setProtection = { enabled, duration -> setProtection(enabled, duration) },
             openCustomPause = { customPauseError = null; customPauseDialog = true },
         )
@@ -791,6 +799,14 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
         item { SectionLabel("服务控制") }
         item { Card(Modifier.fillMaxWidth()) { controls() } }
         item { SectionLabel("保护控制") }
+        item {
+            Card(onClick = openApps, modifier = Modifier.fillMaxWidth()) {
+                ListItem(headlineContent = { Text("应用白名单") },
+                    supportingContent = { Text("选择跳过 DNS 过滤的应用") },
+                    leadingContent = { Icon(Icons.Rounded.Apps, null) },
+                    trailingContent = { Icon(Icons.Rounded.ChevronRight, null) })
+            }
+        }
         item { ManagerCard("广告拦截", protectionStatus) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("过滤保护", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -827,18 +843,18 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DurationField(customPauseHours, { customPauseHours = it; customPauseError = null }, "时", Modifier.weight(1f), 3)
-                        DurationField(customPauseMinutes, { customPauseMinutes = it; customPauseError = null }, "分", Modifier.weight(1f), 2)
-                        DurationField(customPauseSeconds, { customPauseSeconds = it; customPauseError = null }, "秒", Modifier.weight(1f), 2)
+                        DurationWheel(customPauseHours, { customPauseHours = it; customPauseError = null }, "时", Modifier.weight(1f), 576)
+                        DurationWheel(customPauseMinutes, { customPauseMinutes = it; customPauseError = null }, "分", Modifier.weight(1f), 59)
+                        DurationWheel(customPauseSeconds, { customPauseSeconds = it; customPauseError = null }, "秒", Modifier.weight(1f), 59)
                     }
                     customPauseError?.let { ErrorText(it) }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val hours = customPauseHours.toLongOrNull() ?: 0L
-                    val minutes = customPauseMinutes.toLongOrNull() ?: 0L
-                    val seconds = customPauseSeconds.toLongOrNull() ?: 0L
+                    val hours = customPauseHours.toLong()
+                    val minutes = customPauseMinutes.toLong()
+                    val seconds = customPauseSeconds.toLong()
                     if (minutes > 59L || seconds > 59L) {
                         customPauseError = "分钟和秒数需在 0 到 59 之间"
                         return@TextButton
@@ -863,7 +879,7 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
 
 @Composable
 private fun ServiceActions(label: String, running: Boolean?, miui: Boolean, working: Boolean,
-                           blocked: Boolean, action: (String) -> Unit) {
+                           action: (String) -> Unit) {
     if (label.isNotEmpty()) {
         val title = label + when {
             working -> " · 处理中…"
@@ -873,7 +889,19 @@ private fun ServiceActions(label: String, running: Boolean?, miui: Boolean, work
         }
         if (miui) MiuixText(title, style = MiuixTheme.textStyles.body2) else Text(title)
     }
-    androidx.compose.animation.Crossfade(targetState = running, animationSpec = tween(220), label = "service") { state ->
+    val bounce = remember { androidx.compose.animation.core.Animatable(1f) }
+    var previous by remember { mutableStateOf(running) }
+    LaunchedEffect(running, working) {
+        val changed = previous != null && previous != running
+        previous = running
+        if (changed) bounce.snapTo(0.84f)
+        bounce.animateTo(if (working) 0.94f else 1f, spring(dampingRatio = 0.48f, stiffness = 480f))
+    }
+    Box(Modifier.fillMaxWidth().graphicsLayer {
+        scaleX = bounce.value
+        scaleY = 1f + (bounce.value - 1f) * 1.4f
+    }) {
+        val state = running
         if (state == null) {
             if (label.isEmpty()) Text("等待连接模块")
         } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -885,7 +913,7 @@ private fun ServiceActions(label: String, running: Boolean?, miui: Boolean, work
                     else -> Icons.Rounded.RestartAlt
                 }
                 val modifier = Modifier.weight(1f).height(46.dp)
-                val enabled = !working && !blocked && state == running
+                val enabled = !working
                 if (miui) {
                     MiuixButton({ action(key) }, modifier, enabled = enabled,
                         colors = if (key == "stop") MiuixButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.errorContainer,
@@ -910,6 +938,7 @@ private fun MiuixOverviewContent(
     message: String,
     protectionStatus: String,
     controls: @Composable () -> Unit,
+    openApps: () -> Unit,
     setProtection: (Boolean, Long) -> Unit,
     openCustomPause: () -> Unit,
 ) {
@@ -952,6 +981,13 @@ private fun MiuixOverviewContent(
         item { SmallTitle("服务控制") }
         item { MiuixCard(Modifier.fillMaxWidth()) { controls() } }
         item { SmallTitle("保护控制") }
+        item {
+            MiuixCard(Modifier.fillMaxWidth()) {
+                ArrowPreference(title = "应用白名单", summary = "选择跳过 DNS 过滤的应用",
+                    startAction = { MiuixIcon(Icons.Rounded.Apps, null, Modifier.padding(end = 6.dp)) },
+                    onClick = openApps)
+            }
+        }
         item {
             MiuixCard(Modifier.fillMaxWidth()) {
                 SwitchPreference(
@@ -1073,7 +1109,7 @@ private fun QueryLogPage(active: Boolean) {
     val busy = loading || savingRule
     val normalizedRules = userRules
     LaunchedEffect(active) { if (active) reload() }
-    PageList {
+    PageList(gap = 6.dp) {
         item { PageTitle("查询日志", "最近 100 条 DNS 请求及处理结果") }
         item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { confirm = true }, enabled = !busy) { Icon(Icons.Rounded.DeleteSweep, null); Spacer(Modifier.width(8.dp)); Text("清空日志") }
@@ -1084,12 +1120,18 @@ private fun QueryLogPage(active: Boolean) {
         itemsIndexed(entries) { _, row ->
             val queryType = if (row.reverseLookup) "PTR · 反向 DNS 查询" else row.type
             val details = listOf(row.status, row.reason, queryType, row.client).filter(String::isNotEmpty)
-            ManagerCard(row.domain.ifBlank { "未知域名" }, details.joinToString("  ")) {
-                if (row.canEditRule) {
-                    val hasException = row.allowRule in normalizedRules
-                    val canAllow = row.blocked || row.blockRule in normalizedRules
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        OutlinedButton(
+            Card(colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(row.domain.ifBlank { "未知域名" }, style = MaterialTheme.typography.bodyMedium)
+                        Text(details.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                            color = if (row.blocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (row.canEditRule) {
+                        val hasException = row.allowRule in normalizedRules
+                        val canAllow = row.blocked || row.blockRule in normalizedRules
+                        TextButton(contentPadding = PaddingValues(horizontal = 6.dp),
                             enabled = !busy,
                             onClick = {
                                 when {
@@ -1195,100 +1237,182 @@ private fun dnsApps(context: android.content.Context, profiles: String): List<Dn
     }.sortedBy { it.label.lowercase() }
 }
 
-@Composable
-private fun ApplicationAllowList(active: Boolean, onSelect: (FilterList) -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var apps by remember { mutableStateOf(emptyList<DnsApp>()) }
-    var allowed by remember { mutableStateOf(emptySet<String>()) }
-    var hits by remember { mutableStateOf(emptyMap<Int,Long>()) }
-    var mode by remember { mutableStateOf("") }
-    var search by rememberSaveable { mutableStateOf("") }
-    var system by rememberSaveable { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var confirm by remember { mutableStateOf<DnsApp?>(null) }
-    fun refresh(change: DnsApp? = null, enable: Boolean = false) {
-        if (busy) return
-        busy = true
+// Keep writes alive across page navigation. Only one resolver update can
+// run at a time, but each UID shows the most recent choice immediately.
+private class AppSelectionStore(private val context: android.content.Context) {
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate)
+    private val client = ModuleControlClient()
+    var apps by mutableStateOf(emptyList<DnsApp>())
+    var committed by mutableStateOf(emptySet<Int>())
+    val pending = mutableStateMapOf<Int, Pair<DnsApp, Boolean>>()
+    var hits by mutableStateOf(emptyMap<Int, Long>())
+    var mode by mutableStateOf("")
+    var error by mutableStateOf<String?>(null)
+    var loading by mutableStateOf(false)
+    var saved by mutableLongStateOf(0L)
+    private var writing = false
+
+    private fun applyStatus(lines: List<String>) {
+        mode = lines.firstOrNull().orEmpty()
+        committed = lines.drop(1).filter { ':' in it }.mapNotNull { it.substringBefore(':').toIntOrNull() }.toSet()
+        hits = appDnsHits(lines)
+    }
+
+    private suspend fun readStatus() = withContext(Dispatchers.IO) {
+        requireControlSuccess(client.execute("apps-get")).output.trim().lines()
+    }
+
+    fun refresh() {
+        if (loading || writing) return
+        loading = true
         error = null
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
-                    val client = ModuleControlClient()
-                    val data = if (change == null) client.execute("apps-get")
-                        else client.execute(if (enable) "apps-add" else "apps-remove", change.key)
-                    if (data.code == 64) throw IOException("请先安装配套的 beta6 模块并重启手机")
-                    requireControlSuccess(data)
-                    val rows = if (change == null) dnsApps(context, requireControlSuccess(client.execute("apps-profiles")).output) else null
-                    data.output.trim().lines() to rows
+                val rows = withContext(Dispatchers.IO) {
+                    dnsApps(context, requireControlSuccess(client.execute("apps-profiles")).output)
                 }
-                result.second?.let { apps = it }
-                mode = result.first.first()
-                allowed = result.first.drop(1).filter { ':' in it }.toSet()
-                hits = appDnsHits(result.first)
+                applyStatus(readStatus())
+                apps = rows.sortedByDescending { it.uid in committed }
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
                 error = friendlyError(e)
-            } finally { busy = false }
+            } finally {
+                loading = false
+                drain()
+            }
         }
     }
-    if (active) LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh() }
-    val groups = remember(apps) { apps.groupBy { it.uid } }
-    val selected = remember(allowed) { allowed.mapNotNull { it.substringBefore(':').toIntOrNull() }.toSet() }
-    val visible = remember(apps, selected, search, system) {
-        apps.filter { (system || !it.system || it.uid in selected) &&
-            (it.pkg.contains(search.trim(), true) || it.label.contains(search.trim(), true) || it.uid.toString() == search.trim()) }
-            .sortedByDescending { it.uid in selected }
+
+    fun choose(app: DnsApp, on: Boolean) {
+        saved = 0
+        pending[app.uid] = app to on
+        drain()
     }
-    PageList {
-        item { FilterListTabs(FilterList.APPS, onSelect) }
-        item {
-            ManagerCard("应用白名单 · ${selected.size} 组", when (mode) {
-                "active" -> "已配置。复现后刷新，比较 IPv4 DNS 放行计数。系统代发和缓存可能不计入。"
-                "direct" -> "仅支持应用直发 DNS，系统代发查询可能仍被过滤。"
-                "stale" -> "实际规则与白名单不一致，等待模块重新同步。"
-                "unknown" -> "无法核对实际分流规则，请刷新重试。"
-                "paused" -> "白名单已保存，当前网络或系统不支持分流，暂时按原规则过滤。"
+
+    private fun drain() {
+        if (writing || loading || pending.isEmpty()) return
+        writing = true
+        error = null
+        scope.launch {
+            try {
+                delay(180)
+                var wrote = false
+                while (pending.isNotEmpty()) {
+                    val (app, on) = pending.values.first()
+                    try {
+                        if ((app.uid in committed) != on) {
+                            val rows = withContext(Dispatchers.IO) {
+                                val result = client.execute(if (on) "apps-add" else "apps-remove", app.key)
+                                requireControlSuccess(result).output.trim().lines()
+                            }
+                            applyStatus(rows)
+                            check((app.uid in committed) == on) { "请刷新后核对应用状态" }
+                            wrote = true
+                        }
+                    } catch (e: Exception) {
+                        error = app.label + " · " + friendlyError(e)
+                        runCatching { readStatus() }.onSuccess { applyStatus(it) }
+                    } finally {
+                        if (pending[app.uid]?.second == on) pending.remove(app.uid)
+                    }
+                }
+                if (wrote && error == null) saved = android.os.SystemClock.elapsedRealtime()
+            } finally { writing = false }
+        }
+    }
+}
+
+@Composable
+private fun ApplicationAllowList(store: AppSelectionStore) {
+    val context = LocalContext.current
+    val apps = store.apps
+    val selected = store.committed.toMutableSet().apply {
+        store.pending.forEach { (uid, choice) -> if (choice.second) add(uid) else remove(uid) }
+    }
+    var search by rememberSaveable { mutableStateOf("") }
+    var system by rememberSaveable { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf<DnsApp?>(null) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { store.refresh() }
+    val groups = remember(apps) { apps.groupBy { it.uid } }
+    val visible = remember(apps, selected, search, system) {
+        val term = search.trim()
+        apps.filter { (system || !it.system || it.uid in selected) &&
+            (it.pkg.contains(term, true) || it.label.contains(term, true) || it.uid.toString() == term) }
+    }
+    val top = if (LocalThemeSettings.current.value.style == UiStyle.MIUIX)
+        64.dp + WindowInsets.statusBars.asPaddingValues().calculateTopPadding() else 12.dp
+    val grid = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    LaunchedEffect(search, system) { grid.scrollToItem(0) }
+    val stamp = store.saved
+    var showSaved by remember { mutableStateOf(false) }
+    LaunchedEffect(stamp) {
+        val remaining = stamp + 2000L - android.os.SystemClock.elapsedRealtime()
+        showSaved = stamp != 0L && remaining > 0
+        if (showSaved) { delay(remaining); showSaved = false }
+    }
+    Box(Modifier.fillMaxSize().padding(start = 14.dp, end = 14.dp, top = top)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(search, { search = it }, modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("搜索应用、包名或 UID") }, singleLine = true,
+                leadingIcon = { Icon(Icons.Rounded.Search, null) }, shape = RoundedCornerShape(20.dp),
+                trailingIcon = { if (search.isNotEmpty()) IconButton({ search = "" }) { Icon(Icons.Rounded.Clear, "清空") } })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("已选 ${selected.size} 组", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                Text("系统应用", style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.width(8.dp))
+                Switch(system, { system = it })
+                IconButton({ store.refresh() }) { Icon(Icons.Rounded.Refresh, "刷新") }
+            }
+            Text(when (store.mode) {
+                "direct" -> "仅应用直发的 DNS 可放行，系统代发可能仍被过滤。"
+                "stale", "unknown" -> "分流状态尚未确认，请刷新核对。"
+                "paused" -> "分流暂不可用，白名单已保留。"
                 "stopped" -> "服务已停止，白名单将在启动后应用。"
-                else -> "选中的应用跳过 DNS 过滤。共享 UID 的应用会一起切换。"
-            }) {
-                Text("代理代发、应用自带加密 DNS 和已有缓存可能影响结果。请勿放行代发 DNS 的代理应用。", style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(search, { search = it }, modifier = Modifier.fillMaxWidth(),
-                    label = { Text("搜索应用、包名或 UID") }, singleLine = true)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("显示系统应用", Modifier.weight(1f))
-                    Switch(system, { system = it })
-                    TextButton(onClick = { refresh() }, enabled = !busy) { Text("刷新") }
+                else -> "选中后跳过 DNS 过滤。共享 UID 会一起放行，请勿放行代发 DNS 的代理。"
+            }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            store.error?.let { ErrorText(it) }
+            if (visible.isEmpty() && !store.loading && store.error == null) SectionLabel("没有匹配的应用")
+            LazyVerticalGrid(columns = GridCells.Adaptive(96.dp), state = grid, modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())) {
+                gridItems(visible, key = { it.key }) { app ->
+                    val checked = app.uid in selected
+                    val shade by animateColorAsState(if (checked) MaterialTheme.colorScheme.primaryContainer
+                        else blockContainerColor(MaterialTheme.colorScheme.surfaceContainer), label = "selection")
+                    val scale by animateFloatAsState(if (checked) 1f else 0.96f,
+                        spring(dampingRatio = 0.45f, stiffness = 500f), label = "tile")
+                    Column(Modifier.fillMaxWidth().graphicsLayer { scaleX = scale; scaleY = scale }
+                        .clip(RoundedCornerShape(20.dp)).background(shade)
+                        .toggleable(checked, role = Role.Checkbox) { on ->
+                            if (on && groups[app.uid].orEmpty().size > 1) confirm = app else store.choose(app, on)
+                        }.padding(horizontal = 5.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, app.key) {
+                            value = withContext(Dispatchers.IO) {
+                                runCatching { context.packageManager.getApplicationIcon(app.pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+                            }
+                        }
+                        if (image != null) androidx.compose.foundation.Image(image!!, null, Modifier.size(40.dp))
+                        else Icon(Icons.Rounded.Apps, null, Modifier.size(40.dp))
+                        Spacer(Modifier.height(6.dp))
+                        Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                        Text(if (app.uid >= 100000) "用户 ${app.uid / 100000} · ${app.uid}" else "UID ${app.uid}",
+                            maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                        Row(Modifier.height(22.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (checked) {
+                                Icon(Icons.Rounded.CheckCircle, "已选中", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                store.hits[app.uid]?.let { Text(" 放行 $it", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                            }
+                        }
+                    }
                 }
             }
         }
-        if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        error?.let { item { ErrorText(it) } }
-        if (visible.isEmpty() && !busy && error == null) item { SectionLabel("没有匹配的应用") }
-        items(visible, key = { it.key }) { app ->
-            val checked = app.uid in selected
-            val group = groups[app.uid].orEmpty()
-            Card(colors = CardDefaults.cardColors(containerColor = blockContainerColor(MaterialTheme.colorScheme.surfaceContainer))) {
-                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, app.key) {
-                        value = withContext(Dispatchers.IO) {
-                            runCatching { context.packageManager.getApplicationIcon(app.pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
-                        }
-                    }
-                    if (image != null) androidx.compose.foundation.Image(image!!, null, Modifier.size(38.dp))
-                    else Icon(Icons.Rounded.Apps, null, Modifier.size(38.dp))
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(app.pkg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (checked) hits[app.uid]?.let { Text("IPv4 DNS 放行命中 $it 次", style = MaterialTheme.typography.labelSmall) }
-                        Text("UID ${app.uid}" + (if (app.uid >= 100000) " · 用户 ${app.uid / 100000}" else "") +
-                            (if (group.size > 1) " · 共享 ${group.size} 个应用" else ""), style = MaterialTheme.typography.labelSmall)
-                    }
-                    Switch(checked, { on ->
-                        if (on && group.size > 1) confirm = app else refresh(app, on)
-                    }, enabled = !busy && error == null)
+        AnimatedVisibility(showSaved, modifier = Modifier.align(Alignment.TopCenter),
+            enter = androidx.compose.animation.slideInVertically(spring(dampingRatio = 0.68f)) { -it },
+            exit = androidx.compose.animation.slideOutVertically { -it }) {
+            Surface(color = Color(0xFFCA303B), shape = RoundedCornerShape(16.dp), shadowElevation = 4.dp) {
+                Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) {
+                    Text("过滤状态已被保存", color = Color.White, maxLines = 1)
                 }
             }
         }
@@ -1296,7 +1420,7 @@ private fun ApplicationAllowList(active: Boolean, onSelect: (FilterList) -> Unit
     confirm?.let { app ->
         AlertDialog(onDismissRequest = { confirm = null }, title = { Text("一起放行共享 UID 的应用？") },
             text = { Text(groups[app.uid].orEmpty().joinToString("\n") { it.label }) },
-            confirmButton = { TextButton(onClick = { confirm = null; refresh(app, true) }) { Text("一起放行") } },
+            confirmButton = { TextButton(onClick = { confirm = null; store.choose(app, true) }) { Text("一起放行") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
     }
 }
@@ -1308,10 +1432,6 @@ private fun FiltersPage(active: Boolean) {
     val scope = rememberCoroutineScope()
     val snapshot = remember { context.getSharedPreferences(FILTER_SNAPSHOT_PREFS, 0) }
     var selected by rememberSaveable { mutableStateOf(FilterList.BLOCK) }
-    if (selected == FilterList.APPS) {
-        ApplicationAllowList(active) { selected = it }
-        return
-    }
     var filters by remember {
         mutableStateOf(mapOf(FilterList.BLOCK to DEFAULT_FILTERS, FilterList.ALLOW to DEFAULT_ALLOW_FILTERS))
     }
@@ -1330,7 +1450,7 @@ private fun FiltersPage(active: Boolean) {
     suspend fun load() {
         if (!cacheRead) {
             filters = withContext(Dispatchers.IO) {
-                FilterList.entries.filterNot { it == FilterList.APPS }.associateWith { list ->
+                FilterList.entries.associateWith { list ->
                     val cached = snapshot.getString(list.key, null)
                     cached?.let { runCatching { parseFilters(JSONArray(it)) }.getOrNull() }
                         ?: if (list == FilterList.BLOCK) DEFAULT_FILTERS else DEFAULT_ALLOW_FILTERS
@@ -1342,7 +1462,7 @@ private fun FiltersPage(active: Boolean) {
             runCatching {
                 val status = api.get("/control/filtering/status")
                 val editor = snapshot.edit()
-                FilterList.entries.filterNot { it == FilterList.APPS }.associateWith { list ->
+                FilterList.entries.associateWith { list ->
                     val rows = status.optJSONArray(list.key) ?: JSONArray()
                     editor.putString(list.key, rows.toString())
                     parseFilters(rows)
@@ -2648,7 +2768,7 @@ private fun ProxySubscriptions() {
 }
 
 @Composable
-private fun PageList(content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
+private fun PageList(gap: androidx.compose.ui.unit.Dp = 12.dp, content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
     val navigationBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val theme = LocalThemeSettings.current.value
     val topInset = if (theme.style == UiStyle.MIUIX) {
@@ -2657,7 +2777,7 @@ private fun PageList(content: androidx.compose.foundation.lazy.LazyListScope.() 
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, top = topInset, end = 16.dp, bottom = 112.dp + navigationBottom),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(gap),
         content = content,
     )
 }
@@ -2674,15 +2794,37 @@ private fun PauseDurationButton(
 ) = OutlinedButton({ setProtection(false, duration) }, modifier, enabled = enabled) { Text(label) }
 
 @Composable
-private fun DurationField(value: String, onValueChange: (String) -> Unit, label: String, modifier: Modifier, maxLength: Int) =
-    OutlinedTextField(
-        value = value,
-        onValueChange = { onValueChange(it.filter(Char::isDigit).take(maxLength)) },
-        modifier = modifier,
-        label = { Text(label) },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-    )
+private fun DurationWheel(value: Int, changed: (Int) -> Unit, label: String, modifier: Modifier, max: Int) {
+    val latest by rememberUpdatedState(changed)
+    val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+        AndroidView(
+            modifier = Modifier.fillMaxWidth().height(156.dp),
+            factory = { context ->
+                android.widget.NumberPicker(context).apply {
+                    minValue = 0
+                    maxValue = max
+                    wrapSelectorWheel = max == 59
+                    descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    contentDescription = label
+                    setFormatter { it.toString().padStart(2, '0') }
+                    this.value = value
+                    setOnValueChangedListener { view, _, next ->
+                        latest(next)
+                        view.performHapticFeedback(if (android.os.Build.VERSION.SDK_INT >= 27)
+                            android.view.HapticFeedbackConstants.CLOCK_TICK else android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                        view.playSoundEffect(android.view.SoundEffectConstants.CLICK)
+                    }
+                }
+            },
+            update = {
+                if (android.os.Build.VERSION.SDK_INT >= 29) it.textColor = textColor
+                if (it.value != value) it.value = value
+            },
+        )
+    }
+}
 
 private fun formatPauseRemaining(duration: Long): String {
     val totalSeconds = ((duration + 999L) / 1_000L).coerceAtLeast(1L)

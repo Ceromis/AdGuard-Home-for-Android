@@ -1635,11 +1635,6 @@ private fun ProxyHeroCard(
     onSwitchRuleMode: (String) -> Unit,
 ) {
     val okColor = Color(0xFF2E9E5B)
-    val synergyLabel = when (status.dnsSynergy) {
-        "active" -> "AGH 协同去广告"
-        "standalone" -> "独立代理 DNS"
-        else -> "未接管"
-    }
     ProxyCard(title = "") {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -1680,17 +1675,6 @@ private fun ProxyHeroCard(
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            StatusBadgePill(synergyLabel, status.dnsSynergy == "active")
-            StatusBadgePill("Unix Socket · 零控制端口", true)
-            if (status.running && status.memKb > 0L) {
-                StatusBadgePill("内存 ${String.format(Locale.US, "%.1f MiB", status.memKb / 1024.0)}", false)
-            }
-        }
-
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = onToggleRun,
@@ -1728,22 +1712,6 @@ private fun ProxyHeroCard(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun StatusBadgePill(text: String, highlighted: Boolean) {
-    Surface(
-        color = if (highlighted) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
-        else MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(8.dp),
-    ) {
-        Text(
-            text,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
