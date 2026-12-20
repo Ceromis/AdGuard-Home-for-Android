@@ -1,40 +1,10 @@
-// Match the socket UID assigned by Android DNSResolver, not the process owning the file.
-#include <linux/bpf.h>
+// Resolve Android DNSResolver socket ownership outside netd's iptables tables.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <sys/syscall.h>
 #include <fcntl.h>
-
-#define PTR(p) ((uint64_t)(uintptr_t)(p))
-#define INS(op,d,s,o,k) { .code=(op),.dst_reg=(d),.src_reg=(s),.off=(o),.imm=(k) }
-static int call(int cmd,union bpf_attr *attr) {
-    return syscall(__NR_bpf,cmd,attr,sizeof(*attr));
-}
-static int pin_uid(int argc,char **argv) {
-    if(argc!=3) return 2;
-    char *end;
-    long uid=strtol(argv[1],&end,10);
-    if(*end || uid<10000 || uid>999999999 || uid%100000<10000 || uid%100000>19999) return 2;
-    struct bpf_insn code[]={
-        INS(BPF_JMP|BPF_CALL,0,0,0,BPF_FUNC_get_socket_uid),
-        INS(BPF_ALU64|BPF_MOV|BPF_X,1,0,0,0),
-        INS(BPF_ALU64|BPF_MOV|BPF_K,0,0,0,0),
-        INS(BPF_JMP|BPF_JNE|BPF_K,1,0,1,uid),
-        INS(BPF_ALU64|BPF_MOV|BPF_K,0,0,0,1),
-        INS(BPF_JMP|BPF_EXIT,0,0,0,0),
-    };
-    char log[4096]={0};
-    union bpf_attr prog={.prog_type=BPF_PROG_TYPE_SOCKET_FILTER,.insn_cnt=sizeof(code)/sizeof(code[0]),
-        .insns=PTR(code),.license=PTR("GPL"),.log_buf=PTR(log),.log_size=sizeof(log),.log_level=1};
-    int fd=call(BPF_PROG_LOAD,&prog);
-    if(fd<0){perror("socket filter");fprintf(stderr,"%.400s\n",log);return 1;}
-    union bpf_attr pin={.pathname=PTR(argv[2]),.bpf_fd=fd};
-    if(call(BPF_OBJ_PIN,&pin)<0){perror("pin");return 1;}
-    return 0;
-}
-
+#include <sys/mman.h>
 #include <arpa/inet.h>
 #include <poll.h>
 #include <string.h>
@@ -71,32 +41,73 @@ struct pending {
     struct sockaddr_in client;
     uint16_t id;
     unsigned char original[2],question[260];
-    int len;
+    int len,route;
     time_t until;
 };
 static struct pending jobs[128];
-static int relay(const char *ip) {
-    int filtered=!strcmp(ip,"127.0.0.1");
-    struct sockaddr_in local={.sin_family=AF_INET,.sin_port=htons(filtered?35436:35434),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
-    struct sockaddr_in remote={.sin_family=AF_INET,.sin_port=htons(filtered?5353:53)};
-    if(inet_pton(AF_INET,ip,&remote.sin_addr)!=1 || (!filtered && (ntohl(remote.sin_addr.s_addr)>>24)==127)) return 2;
+// Only inspect live, connected IPv4 DNS sockets. Never infer ownership
+// from a port alone, reuse a stale result or allow an ambiguous match.
+static unsigned socket_uid(FILE *udp,const struct sockaddr_in *client) {
+    unsigned uid=0;
+    char line[512],key[32];
+    snprintf(key,sizeof(key),"%08X:%04X ",client->sin_addr.s_addr,ntohs(client->sin_port));
+    if(fseek(udp,0,SEEK_SET))return 0;
+    while(fgets(line,sizeof(line),udp)) {
+        char *addr=strchr(line,':');
+        if(!addr || strncmp(addr+1," ",1) || strncmp(addr+2,key,14))continue;
+        unsigned owner,port;
+        if(sscanf(addr+16,"%*x:%x %*s %*s %*s %*s %u",&port,&owner)!=2 ||
+           port!=53 || !owner || uid)return 0;
+        uid=owner;
+    }
+    return ferror(udp)?0:uid;
+}
+
+struct rule {unsigned uid; uint64_t hits;};
+enum { ROW=39 };
+static int relay(const char *ip,const char *path,int count,char **ids) {
+    if(count<1 || count>65536)return 2;
+    struct rule *rules=calloc(count,sizeof(*rules));
+    if(!rules)return 1;
+    FILE *udp=fopen("/proc/net/udp","re");
+    char header[512];
+    if(!udp || !fgets(header,sizeof(header),udp) || !strstr(header,"local_address"))return 1;
+    int fd=open(path,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0 || ftruncate(fd,count*ROW))return 1;
+    char *stats=mmap(NULL,count*ROW,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    close(fd);
+    if(stats==MAP_FAILED)return 1;
+    for(int i=0;i<count;i++) {
+        char *end;
+        long uid=strtol(ids[i],&end,10);
+        if(*end || uid<10000 || uid>999999999 || uid%100000<10000 || uid%100000>19999)return 2;
+        rules[i].uid=uid;
+        char row[ROW+1];
+        snprintf(row,sizeof(row),"hits %9ld %23d\n",uid,0);
+        memcpy(stats+i*ROW,row,ROW);
+    }
+    struct sockaddr_in local={.sin_family=AF_INET,.sin_port=htons(35436),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in remote={.sin_family=AF_INET,.sin_port=htons(53)};
+    if(inet_pton(AF_INET,ip,&remote.sin_addr)!=1 || (ntohl(remote.sin_addr.s_addr)>>24)==127)return 2;
     int server=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
     int upstream=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
-    if(bind(server,(void*)&local,sizeof(local))) return 1;
-    local.sin_port=0;local.sin_addr.s_addr=INADDR_ANY;
+    int filter=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    if(bind(server,(void*)&local,sizeof(local)))return 1;
+    local.sin_port=htons(5353);
+    if(connect(filter,(void*)&local,sizeof(local)))return 1;
     socklen_t size=sizeof(local);
-    if(bind(upstream,(void*)&local,size)||getsockname(upstream,(void*)&local,&size)||connect(upstream,(void*)&remote,sizeof(remote))) return 1;
+    if(connect(upstream,(void*)&remote,sizeof(remote))||getsockname(upstream,(void*)&local,&size))return 1;
     printf("%u\n",ntohs(local.sin_port)); fflush(stdout);
-    struct pollfd fds[2]={{server,POLLIN,0},{upstream,POLLIN,0}};
+    struct pollfd fds[3]={{server,POLLIN,0},{filter,POLLIN,0},{upstream,POLLIN,0}};
     for(;;) {
-        if(poll(fds,2,-1)<0) { if(errno==EINTR) continue; return 1; }
-        for(int side=1;side>=0;side--) {
+        if(poll(fds,3,-1)<0) { if(errno==EINTR) continue; return 1; }
+        for(int side=2;side>=0;side--) {
             if(!fds[side].revents) continue;
             unsigned char b[4096];
             struct sockaddr_in peer;
             size=sizeof(peer);
             int n=recvfrom(fds[side].fd,b,sizeof(b),MSG_DONTWAIT|MSG_TRUNC,(void*)&peer,&size);
-            if(n<17 || n>(int)sizeof(b) || word(b+4)!=1 || (b[2]>>7)!=side || (b[2]&0x78)) continue;
+            if(n<17 || n>(int)sizeof(b) || word(b+4)!=1 || (b[2]>>7)!=(side!=0) || (b[2]&0x78)) continue;
             int p=skip_name(b,n,12,0);
             if(p<0 || p+4>n || p>267 || word(b+p+2)!=1) continue;
             int len=p+4-12;
@@ -117,12 +128,21 @@ static int relay(const char *ip) {
                     if(j==128) break;
                 } while(1);
                 memcpy(b,&job->id,2);
-                if(send(upstream,b,n,0)!=n) job->until=0;
+                unsigned uid=socket_uid(udp,&peer);
+                int idx=0;
+                while(idx<count && rules[idx].uid!=uid)idx++;
+                job->route=idx<count?2:1;
+                if(send(fds[job->route].fd,b,n,0)!=n)job->until=0;
+                else if(idx<count) {
+                    char value[24];
+                    snprintf(value,sizeof(value),"%23llu",(unsigned long long)++rules[idx].hits);
+                    memcpy(stats+idx*ROW+15,value,23);
+                }
             } else {
                 for(int i=0;i<128;i++) {
                     struct pending *job=&jobs[i];
-                    if(job->until<=now.tv_sec || memcmp(&job->id,b,2) || job->len!=len || memcmp(job->question,b+12,len)) continue;
-                    if((!filtered || (b[3]&15)==3) && !expire(b,n,p+4)) break;
+                    if(job->route!=side || job->until<=now.tv_sec || memcmp(&job->id,b,2) || job->len!=len || memcmp(job->question,b+12,len)) continue;
+                    if((side==2 || (b[3]&15)==3) && !expire(b,n,p+4)) break;
                     memcpy(b,job->original,2);
                     sendto(server,b,n,0,(void*)&job->client,sizeof(job->client));job->until=0;break;
                 }
@@ -131,7 +151,6 @@ static int relay(const char *ip) {
     }
 }
 int main(int argc,char **argv) {
-    if(argc==3 && !strcmp(argv[1],"relay")) return relay(argv[2]);
-    return pin_uid(argc,argv);
+    if(argc>=5 && !strcmp(argv[1],"route"))return relay(argv[2],argv[3],argc-4,argv+4);
+    return 2;
 }
-

@@ -49,12 +49,9 @@ APP_RELAY=$DATA_DIR/work/dns-relay
 app_nat() { "$IPTABLES" -w 2 -t nat "$@"; }
 
 app_relay_alive() {
-  local file pid port server
-  for file in allow filter; do
-    [ -s "$APP_RELAY.$file.pid" ] || return 1
-    pid=$(cat "$APP_RELAY.$file.pid")
-    agh_pid_matches "$pid" aghuid || return 1
-  done
+  local pid port server
+  read -r pid < "$APP_RELAY.allow.pid" || return 1
+  agh_pid_matches "$pid" aghuid || return 1
   read -r server < "$APP_RELAY.server" || return 1
   read -r port < "$APP_RELAY.allow.port" || return 1
   case "$server" in ''|*[!0-9.]*) return 1 ;; esac
@@ -62,8 +59,9 @@ app_relay_alive() {
   {
     app_nat -C AGH_DNS -p udp -j AGH_UID &&
     app_nat -C AGH_UID -p udp -d "$server" --sport "$port" -m owner --uid-owner 0 -j ACCEPT &&
+    app_nat -C AGH_UID -p udp -d 127.0.0.1 -j REDIRECT --to-ports 35436 &&
     app_nat -C AGH_UID -p udp -m owner --uid-owner 0 -j REDIRECT --to-ports 35436 &&
-    app_nat -C OUTPUT -p udp -d 127.0.0.1 --dport 35434 -j REDIRECT --to-ports 5353
+    [ -s "$APP_RELAY.hits" ]
   } >/dev/null 2>&1
 }
 
@@ -83,23 +81,19 @@ app_relay_stop() {
   for pin in /sys/fs/bpf/agh_dns_uid_[0-9]*; do
     [ ! -e "$pin" ] || rm -f "$pin"
   done
-  rm -f "$APP_RELAY.mode" "$APP_RELAY.server" "$APP_RELAY.failed"
+  rm -f "$APP_RELAY.hits" "$APP_RELAY.mode" "$APP_RELAY.server" "$APP_RELAY.failed"
 }
 
 app_relay_install() {
-  local bin=$MODDIR/system/bin/aghuid server=$1 ids=$2 port uid pin tries=0
+  local bin=$MODDIR/system/bin/aghuid server=$1 ids=$2 port tries=0
   [ -x "$bin" ] || return 1
   app_nat -N AGH_UID || return 1
-  for uid in $ids; do
-    pin=/sys/fs/bpf/agh_dns_uid_$uid
-    "$bin" "$uid" "$pin" || return 1
-    app_nat -A AGH_UID -p udp -m bpf --object-pinned "$pin" -j REDIRECT --to-ports 35434 || return 1
-  done
-  "$bin" relay "$server" 8>&- 9>&- </dev/null > "$APP_RELAY.allow.port" 2>>"$LOG_FILE" &
+  # Keep third-party BPF programs out of NAT. netd rewrites this table
+  # when a hotspot starts and may not have permission to reload them.
+  "$bin" route "$server" "$APP_RELAY.hits" $ids 8>&- 9>&- </dev/null > "$APP_RELAY.allow.port" 2>>"$LOG_FILE" &
   echo "$!" > "$APP_RELAY.allow.pid"
-  "$bin" relay 127.0.0.1 8>&- 9>&- </dev/null > "$APP_RELAY.filter.port" 2>>"$LOG_FILE" &
-  echo "$!" > "$APP_RELAY.filter.pid"
-  while [ ! -s "$APP_RELAY.allow.port" ] || [ ! -s "$APP_RELAY.filter.port" ]; do
+  while [ ! -s "$APP_RELAY.allow.port" ]; do
+    kill -0 "$!" 2>/dev/null || return 1
     tries=$((tries+1))
     [ "$tries" -le 20 ] || return 1
     sleep 0.05
@@ -107,8 +101,8 @@ app_relay_install() {
   port=$(cat "$APP_RELAY.allow.port")
   case "$port" in ''|*[!0-9]*) return 1 ;; esac
   app_nat -I AGH_UID 1 -p udp -d "$server" --sport "$port" -m owner --uid-owner 0 -j ACCEPT || return 1
+  app_nat -A AGH_UID -p udp -d 127.0.0.1 -j REDIRECT --to-ports 35436 || return 1
   app_nat -A AGH_UID -p udp -m owner --uid-owner 0 -j REDIRECT --to-ports 35436 || return 1
-  app_nat -I OUTPUT 1 -p udp -d 127.0.0.1 --dport 35434 -j REDIRECT --to-ports 5353 || return 1
   app_nat -I AGH_DNS 1 -p udp -j AGH_UID || return 1
   echo "$server" > "$APP_RELAY.server" || return 1
   app_relay_alive || return 1
@@ -126,15 +120,7 @@ app_relay_start() {
 }
 
 app_relay_hits() {
-  app_nat -S AGH_UID -v 2>/dev/null | awk '
-    /--object-pinned/ && /--to-ports 35434/ {
-      uid=""; packets=""
-      for(i=1;i<NF;i++) {
-        if($i=="--object-pinned"){uid=$(i+1);sub(/^.*agh_dns_uid_/,"",uid)}
-        if($i=="-c") packets=$(i+1)
-      }
-      if(uid ~ /^[0-9]+$/ && packets ~ /^[0-9]+$/) print "hits",uid,packets
-    }'
+  awk '$1=="hits" && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ {print "hits",$2,$3}' "$APP_RELAY.hits"
 }
 
 # Piggyback on periodic sync. No timer or process while the list is empty.
