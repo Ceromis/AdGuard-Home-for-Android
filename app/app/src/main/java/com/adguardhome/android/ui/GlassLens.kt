@@ -1,4 +1,5 @@
-// Native adaptation of Ceromis liquid-glass-tab-all-android. See third_party/liquid-glass/NOTICE.
+// Native adaptation of SukiSU / Kyant0 AndroidLiquidGlass & Ceromis liquid-glass-tab-all-android (Apache 2.0).
+// See third_party/liquid-glass/NOTICE.
 package com.adguardhome.android.ui
 
 import android.graphics.RuntimeShader
@@ -67,46 +68,73 @@ internal fun interface LensFilter {
     fun effect(size: Size, density: Float, lens: GlassLens, accent: Color): RenderEffect?
 }
 
-internal class GlassShaders(val tabs: LensFilter, val backdrop: LensFilter) {
+internal class GlassShaders(
+    val tabs: LensFilter,
+    val rail: LensFilter,
+    val droplet: LensFilter,
+) {
     companion object {
         fun create(): GlassShaders? {
             if (Build.VERSION.SDK_INT < 33) return null
-            return runCatching { GlassShaders(AgslFilter(true), AgslFilter(false)) }
-                .onFailure { android.util.Log.w("GlassTabs", "Using scale fallback", it) }.getOrNull()
+            return runCatching {
+                GlassShaders(
+                    tabs = AgslIconsFilter(),
+                    rail = AgslRailFilter(),
+                    droplet = AgslDropletFilter(),
+                )
+            }.onFailure { android.util.Log.w("GlassTabs", "Using scale fallback", it) }.getOrNull()
         }
     }
 }
 
 // Keep API 33 symbols isolated from the legacy verifier.
 @RequiresApi(33)
-private class AgslFilter(private val content: Boolean) : LensFilter {
-    private val shader = RuntimeShader(if (content) ICONS_SHADER else BACKDROP_SHADER)
+private class AgslIconsFilter : LensFilter {
+    private val shader = RuntimeShader(ICONS_SHADER)
     override fun effect(size: Size, density: Float, lens: GlassLens, accent: Color): RenderEffect? {
-        if (size.width <= 8 * density || size.height <= 0) return null
-        if (content) {
-            if (lens.pressure < .001f) return null
-            val rect = lens.rect(size, density)
-            shader.setFloatUniform("drop", rect.center.x, rect.center.y, rect.width / 2, rect.height / 2)
-            shader.setFloatUniform("press", lens.pressure)
-            shader.setFloatUniform("dp", density)
-            shader.setFloatUniform("slot", (size.width - 8 * density) / lens.count)
-            shader.setFloatUniform("accent", accent.red, accent.green, accent.blue)
-        } else {
-            val margin = (12 * density).roundToInt().toFloat()
-            val halfW = max(1f, size.width / 2f - margin)
-            val halfH = max(1f, size.height / 2f - margin)
-            val rect = lens.onBackdrop(size, density)
-            shader.setFloatUniform("bounds", size.width, size.height)
-            shader.setFloatUniform("bar", size.width / 2f, size.height / 2f, halfW, halfH)
-            shader.setFloatUniform("drop", rect.center.x, rect.center.y, rect.width / 2, rect.height / 2)
-            shader.setFloatUniform("press", lens.pressure)
-            shader.setFloatUniform("dp", density)
-        }
+        if (size.width <= 8 * density || size.height <= 0 || lens.pressure < .001f) return null
+        val rect = lens.rect(size, density)
+        shader.setFloatUniform("drop", rect.center.x, rect.center.y, rect.width / 2, rect.height / 2)
+        shader.setFloatUniform("press", lens.pressure)
+        shader.setFloatUniform("dp", density)
+        shader.setFloatUniform("slot", (size.width - 8 * density) / lens.count)
+        shader.setFloatUniform("accent", accent.red, accent.green, accent.blue)
         return android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "image").asComposeRenderEffect()
     }
 }
 
-// 1:1 AGSL port of Ceromis/liquid-glass-tab-all-android shaders/nav_content.frag.
+// SukiSU FloatingBottomBar base rail: 24dp rounded-rect refraction + vibrancy saturation.
+@RequiresApi(33)
+private class AgslRailFilter : LensFilter {
+    private val shader = RuntimeShader(RAIL_REFRACTION_SHADER)
+    override fun effect(size: Size, density: Float, lens: GlassLens, accent: Color): RenderEffect? {
+        if (size.width <= 8 * density || size.height <= 0) return null
+        val margin = (12 * density).roundToInt().toFloat()
+        val halfW = max(1f, size.width / 2f - margin)
+        val halfH = max(1f, size.height / 2f - margin)
+        shader.setFloatUniform("bounds", size.width, size.height)
+        shader.setFloatUniform("bar", size.width / 2f, size.height / 2f, halfW, halfH)
+        shader.setFloatUniform("dp", density)
+        return android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
+    }
+}
+
+// SukiSU FloatingBottomBar magnified droplet: 10dp/14dp refraction + depthEffect + 7-band chromatic dispersion.
+@RequiresApi(33)
+private class AgslDropletFilter : LensFilter {
+    private val shader = RuntimeShader(DROPLET_DISPERSION_SHADER)
+    override fun effect(size: Size, density: Float, lens: GlassLens, accent: Color): RenderEffect? {
+        if (size.width <= 8 * density || size.height <= 0 || lens.pressure < .001f) return null
+        val rect = lens.onBackdrop(size, density)
+        shader.setFloatUniform("bounds", size.width, size.height)
+        shader.setFloatUniform("drop", rect.center.x, rect.center.y, rect.width / 2f, rect.height / 2f)
+        shader.setFloatUniform("refractionHeight", 10f * density * lens.pressure)
+        shader.setFloatUniform("refractionAmount", -14f * density * lens.pressure)
+        shader.setFloatUniform("chromaticAberration", 0.5f)
+        return android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
+    }
+}
+
 private const val ICONS_SHADER = """
 uniform shader image;
 uniform float4 drop;
@@ -137,65 +165,140 @@ half4 main(float2 p) {
 }
 """
 
-// 1:1 AGSL port of Ceromis/liquid-glass-tab-all-android shaders/nav_backdrop.frag.
-private const val BACKDROP_SHADER = """
-uniform shader image;
+private const val SUKISU_SDF = """
+float sdRoundedRect(float2 coord, float2 halfSize, float radius) {
+    float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
+    float outside = length(max(cornerCoord, 0.0)) - radius;
+    float inside = min(max(cornerCoord.x, cornerCoord.y), 0.0);
+    return outside + inside;
+}
+
+float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {
+    float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
+    if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
+        float2 clamped = max(cornerCoord, 0.0);
+        float len = max(length(clamped), 0.0001);
+        return sign(coord) * (clamped / len);
+    } else {
+        float gradX = step(cornerCoord.y, cornerCoord.x);
+        return sign(coord) * float2(gradX, 1.0 - gradX);
+    }
+}
+
+float circleMap(float x) {
+    return 1.0 - sqrt(max(1.0 - x * x, 0.0));
+}
+"""
+
+// Direct AGSL port of SukiSU Lens.kt ROUNDED_RECT_REFRACTION_SHADER + Vibrancy.kt.
+private const val RAIL_REFRACTION_SHADER = """
+uniform shader content;
 uniform float2 bounds;
 uniform float4 bar;
-uniform float4 drop;
-uniform float press;
 uniform float dp;
 
-float3 capsule(float2 local, float2 halfSize) {
-    float radius = min(halfSize.x, halfSize.y);
-    float2 span = max(halfSize - float2(radius), float2(0.0));
-    float2 normal = local - clamp(local, -span, span);
-    float dist = length(normal);
-    return float3(dist - radius, normal / max(dist, 0.01));
-}
-
-float lensBend(float signedDistance, float bevel) {
-    float rim = clamp(1.0 + signedDistance / max(bevel, 0.01), 0.0, 1.0);
-    return 1.0 - sqrt(max(1.0 - rim * rim, 0.0));
-}
+$SUKISU_SDF
 
 half4 sampleClamped(float2 pt) {
-    return image.eval(clamp(pt, float2(0.5), bounds - float2(0.5)));
+    return content.eval(clamp(pt, float2(0.5), bounds - float2(0.5)));
 }
 
-half4 main(float2 p) {
-    float2 dropletSample = p;
-    float2 dispersion = float2(0.0);
-    if (press > 0.001 && drop.z > 0.0 && drop.w > 0.0) {
-        float2 dropPoint = p - drop.xy;
-        float3 profile = capsule(dropPoint, drop.zw);
-        if (profile.x <= 0.0) {
-            float bevel = 10.0 * dp * press;
-            float bend = lensBend(profile.x, bevel);
-            float2 normal = normalize(profile.yz + dropPoint / max(length(dropPoint), 0.01) + float2(0.0001));
-            float2 offset = normal * (14.0 * dp * press * bend);
-            dropletSample -= offset;
-            float corner = clamp(dropPoint.x * dropPoint.y / (drop.z * drop.w), -1.0, 1.0);
-            dispersion = offset * (0.5 * corner);
-        }
-    }
-    float3 barProfile = capsule(dropletSample - bar.xy, bar.zw);
-    float baseAmount = 24.0 * dp;
-    float baseBend = lensBend(barProfile.x, baseAmount);
-    float2 focused = dropletSample - barProfile.yz * (baseAmount * baseBend);
+half4 main(float2 coord) {
+    float2 halfSize = bar.zw;
+    float2 centered = coord - bar.xy;
+    float radius = min(halfSize.x, halfSize.y);
+    float refractionHeight = 24.0 * dp;
+    float refractionAmount = -24.0 * dp;
 
-    half4 glass = sampleClamped(focused);
-    if (dot(dispersion, dispersion) > 0.04) {
-        half4 warm = sampleClamped(focused - dispersion);
-        half4 cool = sampleClamped(focused + dispersion);
-        glass.rgb = half3(
-            mix(glass.r, warm.r, half(0.85)),
-            (warm.g + half(2.0) * glass.g + cool.g) * half(0.25),
-            mix(glass.b, cool.b, half(0.85))
-        );
+    float sd = sdRoundedRect(centered, halfSize, radius);
+    half4 color;
+    if (-sd >= refractionHeight) {
+        color = sampleClamped(coord);
+    } else {
+        sd = min(sd, 0.0);
+        float d = circleMap(1.0 - -sd / max(refractionHeight, 0.01)) * refractionAmount;
+        float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
+        float2 grad = gradSdRoundedRect(centered, halfSize, gradRadius);
+        color = sampleClamped(coord + d * grad);
     }
-    half luma = dot(glass.rgb, half3(0.2126, 0.7152, 0.0722));
-    glass.rgb = clamp(mix(half3(luma), glass.rgb, half(1.12)), half3(0.0), half3(glass.a));
-    return glass;
+    half luma = dot(color.rgb, half3(0.2126, 0.7152, 0.0722));
+    color.rgb = clamp(mix(half3(luma), color.rgb, half(1.35)), half3(0.0), half3(color.a));
+    return color;
+}
+"""
+
+// Direct AGSL port of SukiSU Lens.kt ROUNDED_RECT_REFRACTION_WITH_DISPERSION_SHADER (7-band spectral dispersion).
+private const val DROPLET_DISPERSION_SHADER = """
+uniform shader content;
+uniform float2 bounds;
+uniform float4 drop;
+uniform float refractionHeight;
+uniform float refractionAmount;
+uniform float chromaticAberration;
+
+$SUKISU_SDF
+
+half4 sampleClamped(float2 pt) {
+    return content.eval(clamp(pt, float2(0.5), bounds - float2(0.5)));
+}
+
+half4 main(float2 coord) {
+    float2 halfSize = drop.zw;
+    float2 centeredCoord = coord - drop.xy;
+    float radius = min(halfSize.x, halfSize.y);
+
+    float sd = sdRoundedRect(centeredCoord, halfSize, radius);
+    if (refractionHeight <= 0.01 || -sd >= refractionHeight) {
+        return sampleClamped(coord);
+    }
+    sd = min(sd, 0.0);
+
+    float d = circleMap(1.0 - -sd / refractionHeight) * refractionAmount;
+    float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
+    float2 radial = centeredCoord / max(length(centeredCoord), 0.0001);
+    float2 rawGrad = gradSdRoundedRect(centeredCoord, halfSize, gradRadius) + radial;
+    float2 grad = rawGrad / max(length(rawGrad), 0.0001);
+
+    float2 refractedCoord = coord + d * grad;
+    float dispersionIntensity = chromaticAberration *
+        clamp((centeredCoord.x * centeredCoord.y) / max(halfSize.x * halfSize.y, 1.0), -1.0, 1.0);
+    float2 dispersedCoord = d * grad * dispersionIntensity;
+
+    half4 color = half4(0.0);
+
+    half4 red = sampleClamped(refractedCoord + dispersedCoord);
+    color.r += red.r / half(3.5);
+    color.a += red.a / half(7.0);
+
+    half4 orange = sampleClamped(refractedCoord + dispersedCoord * (2.0 / 3.0));
+    color.r += orange.r / half(3.5);
+    color.g += orange.g / half(7.0);
+    color.a += orange.a / half(7.0);
+
+    half4 yellow = sampleClamped(refractedCoord + dispersedCoord * (1.0 / 3.0));
+    color.r += yellow.r / half(3.5);
+    color.g += yellow.g / half(3.5);
+    color.a += yellow.a / half(7.0);
+
+    half4 green = sampleClamped(refractedCoord);
+    color.g += green.g / half(3.5);
+    color.a += green.a / half(7.0);
+
+    half4 cyan = sampleClamped(refractedCoord - dispersedCoord * (1.0 / 3.0));
+    color.g += cyan.g / half(3.5);
+    color.b += cyan.b / half(3.0);
+    color.a += cyan.a / half(7.0);
+
+    half4 blue = sampleClamped(refractedCoord - dispersedCoord * (2.0 / 3.0));
+    color.b += blue.b / half(3.0);
+    color.a += blue.a / half(7.0);
+
+    half4 purple = sampleClamped(refractedCoord - dispersedCoord);
+    color.r += purple.r / half(7.0);
+    color.b += purple.b / half(3.0);
+    color.a += purple.a / half(7.0);
+
+    color.rgb = clamp(color.rgb, half3(0.0), half3(color.a));
+    return color;
 }
 """

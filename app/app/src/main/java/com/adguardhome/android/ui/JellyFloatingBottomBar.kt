@@ -1,6 +1,6 @@
 /*
- * Native Compose adaptation of Ceromis liquid-glass-tab-all-android and the
- * KernelSU Manager floating bar (Apache 2.0). See third_party/liquid-glass/NOTICE.
+ * Native Compose adaptation of SukiSU FloatingBottomBar (Kyant0/AndroidLiquidGlass)
+ * and Ceromis liquid-glass-tab-all-android (Apache 2.0). See third_party/liquid-glass/NOTICE.
  */
 package com.adguardhome.android.ui
 
@@ -90,29 +90,34 @@ fun JellyFloatingBottomBar(
     }
     val stretch by animateFloatAsState(speed, spring(.65f, 310f), label = "lens stretch")
     val light = rememberGlassLight()
-    val bloomLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val railShadowLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val railSample = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val railLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
     val innerShadowLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
-    val glassSample = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val bloomLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
     var barBoxOrigin by remember { mutableStateOf(Offset.Zero) }
     val screenDensity = androidx.compose.ui.platform.LocalDensity.current
-    // Matches Ceromis/liquid-glass-tab-all-android _lensBlur (sigma = 4 logical px).
-    val glassBlur = remember(screenDensity) {
+    val railBlur = remember(screenDensity) {
         if (supportsBarBlur()) {
+            // SukiSU FloatingBottomBar line 385: blur(4.dp, 4.dp) on the base rail.
             val sigma = with(screenDensity) { 4.dp.toPx() }
             BlurEffect(sigma, sigma, TileMode.Clamp)
         } else null
     }
-    DisposableEffect(bloomLayer, innerShadowLayer, screenDensity) {
-        val radius = with(screenDensity) { 2.3.dp.toPx() }
-        bloomLayer?.renderEffect = BlurEffect(radius, radius, TileMode.Decal)
-        // SukiSU FloatingBottomBar InnerShadow radius = 8.dp.
+    DisposableEffect(railShadowLayer, innerShadowLayer, bloomLayer, screenDensity) {
+        // SukiSU FloatingBottomBar line 364: soft symmetric 10.dp outer shadow (alpha 0.10 light / 0.20 dark).
+        val outerShadowRadius = with(screenDensity) { 10.dp.toPx() }
+        railShadowLayer?.renderEffect = BlurEffect(outerShadowRadius, outerShadowRadius, TileMode.Decal)
+        // SukiSU FloatingBottomBar line 509: silky 8.dp InnerShadow inside the magnified droplet.
         val innerRadius = with(screenDensity) { 8.dp.toPx() }
         innerShadowLayer?.renderEffect = BlurEffect(innerRadius, innerRadius, TileMode.Clamp)
+        // SukiSU iosIndicatorSpecular: 2.0.dp inner bloom stroke.
+        val bloomRadius = with(screenDensity) { 2.0.dp.toPx() }
+        bloomLayer?.renderEffect = BlurEffect(bloomRadius, bloomRadius, TileMode.Decal)
         onDispose { }
     }
     val surface = MaterialTheme.colorScheme.surface
     val dark = surface.luminance() < .5f
-    // Exact Ceromis glassTint: pure Color.White in light mode, surface in dark mode.
     val glassTint = if (dark) surface else Color.White
     val accent = tabAccent()
     var shaders by remember { mutableStateOf<GlassShaders?>(null) }
@@ -141,78 +146,203 @@ fun JellyFloatingBottomBar(
         if (priming && current.pressure < .002f) current.copy(pressure = .002f) else current
     }
     Box(modifier.height(88.dp), contentAlignment = Alignment.Center) {
-        // Layer 1: Outer elevation shadow strictly outside the translucent glass (rail union droplet).
-        Box(Modifier.matchParentSize().graphicsLayer {
-            translationX = maxPull.toPx() * pull
-        }.drawWithCache {
-            val rail = Path().apply { addRoundRect(railBounds(size, density)) }
-            val aperture = Path()
-            onDrawWithContent {
-                val r = lens().onBackdrop(size, density)
-                aperture.reset()
-                aperture.addRoundRect(RoundRect(r, CornerRadius(min(r.width, r.height) / 2)))
-                clipPath(rail, ClipOp.Difference) {
-                    clipPath(aperture, ClipOp.Difference) { this@onDrawWithContent.drawContent() }
+        // Layer 1: Airy SukiSU outer shadow (10.dp blur, alpha 0.10 light / 0.20 dark),
+        // clipped strictly outside rail and droplet so it stays light and clean with no dark bar smudge.
+        if (railShadowLayer != null) {
+            Box(Modifier.matchParentSize().graphicsLayer {
+                translationX = maxPull.toPx() * pull
+            }.drawWithCache {
+                val railRr = railBounds(size, density)
+                val rail = Path().apply { addRoundRect(railRr) }
+                val aperture = Path()
+                onDrawBehind {
+                    if (size.width < 1f || size.height < 1f) return@onDrawBehind
+                    val drop = lens()
+                    val r = drop.onBackdrop(size, density)
+                    aperture.reset()
+                    aperture.addRoundRect(RoundRect(r, CornerRadius(min(r.width, r.height) / 2)))
+                    clipPath(rail, ClipOp.Difference) {
+                        clipPath(aperture, ClipOp.Difference) {
+                            val inset = 16.dp.roundToPx()
+                            val shadowColor = Color.Black.copy(alpha = if (dark) .20f else .10f)
+                            railShadowLayer.record(
+                                androidx.compose.ui.unit.Density(density, fontScale),
+                                layoutDirection,
+                                IntSize(size.width.roundToInt() + inset * 2, size.height.roundToInt() + inset * 2),
+                            ) {
+                                translate(inset.toFloat(), inset.toFloat()) {
+                                    drawRoundRect(
+                                        color = shadowColor,
+                                        topLeft = Offset(railRr.left, railRr.top),
+                                        size = Size(railRr.width, railRr.height),
+                                        cornerRadius = railRr.topLeftCornerRadius,
+                                    )
+                                }
+                            }
+                            translate(-inset.toFloat(), -inset.toFloat()) { drawLayer(railShadowLayer) }
+                        }
+                    }
                 }
-            }
-        }.graphicsLayer {
-            shape = RailOutline
-            shadowElevation = 7.dp.toPx()
-        })
+            })
+        } else {
+            Box(Modifier.matchParentSize().graphicsLayer {
+                translationX = maxPull.toPx() * pull
+            }.drawWithCache {
+                val rail = Path().apply { addRoundRect(railBounds(size, density)) }
+                val aperture = Path()
+                onDrawWithContent {
+                    val r = lens().onBackdrop(size, density)
+                    aperture.reset()
+                    aperture.addRoundRect(RoundRect(r, CornerRadius(min(r.width, r.height) / 2)))
+                    clipPath(rail, ClipOp.Difference) {
+                        clipPath(aperture, ClipOp.Difference) { this@onDrawWithContent.drawContent() }
+                    }
+                }
+            }.graphicsLayer {
+                shape = RailOutline
+                shadowElevation = 4.dp.toPx()
+            })
+        }
 
-        // Layer 2: Unified (rail union droplet) glass body + live backdrop refraction.
-        // Mirrors Ceromis _GlassClipper + BackdropFilter(nav_backdrop.frag) + _GlassLighting tint:
-        // one seamless PathOperation.Union with zero DstOut hole and zero rail seam across the droplet.
+        // Layer 2: SukiSU frosted base rail — 4.dp blur + 24.dp edge refraction + 0.40 pure white/surface tint.
+        // Recorded into railLayer so Layer 3 composites (raw sharp page + frosted rail) with zero double-blur.
         Box(Modifier.matchParentSize()
             .onGloballyPositioned { barBoxOrigin = it.positionInRoot() }
             .graphicsLayer {
                 translationX = maxPull.toPx() * pull
             }.drawWithCache {
                 val rail = Path().apply { addRoundRect(railBounds(size, density)) }
-                val aperture = Path()
-                val union = Path()
                 onDrawWithContent {
                     if (size.width < 1f || size.height < 1f) return@onDrawWithContent
-                    val drop = lens()
-                    val clipShape = if (drop.pressure <= .001f) {
-                        rail
+                    val hasLiveBackdrop = blurEnabled && backdrop.layer != null && railSample != null
+                    val tintAlpha = if (hasLiveBackdrop) .40f else .78f
+                    if (railLayer != null) {
+                        railLayer.record {
+                            clipPath(rail) {
+                                this@onDrawWithContent.drawContent()
+                                drawRect(glassTint.copy(alpha = tintAlpha))
+                            }
+                        }
+                        drawLayer(railLayer)
                     } else {
-                        val r = drop.onBackdrop(size, density)
-                        aperture.reset()
-                        aperture.addRoundRect(RoundRect(r, CornerRadius(min(r.width, r.height) / 2)))
-                        union.reset()
-                        union.op(rail, aperture, PathOperation.Union)
-                        union
-                    }
-                    val hasLiveBackdrop = blurEnabled && backdrop.layer != null && glassSample != null
-                    clipPath(clipShape) {
-                        this@onDrawWithContent.drawContent()
-                        // Ceromis _GlassLighting line 633: uniform pure glassTint (0.39 over blurred
-                        // refracted backdrop, or 0.78 clean frosted glass when blur is turned off).
-                        drawRect(glassTint.copy(alpha = if (hasLiveBackdrop) .39f else .78f))
+                        clipPath(rail) {
+                            this@onDrawWithContent.drawContent()
+                            drawRect(glassTint.copy(alpha = tintAlpha))
+                        }
                     }
                 }
             }.graphicsLayer {
                 val source = if (blurEnabled) backdrop.layer else null
                 renderEffect = if (source != null) {
-                    shaders?.backdrop?.effect(size, density, effectiveLens(), accent)
+                    shaders?.rail?.effect(size, density, lens(), accent)
                 } else null
             }.drawBehind {
                 if (size.width < 1f || size.height < 1f) return@drawBehind
                 val source = if (blurEnabled) backdrop.layer else null
-                if (source != null && glassSample != null) {
+                if (source != null && railSample != null) {
                     val pullPx = maxPull.toPx() * pull
                     val delta = backdrop.origin - barBoxOrigin - Offset(pullPx, 0f)
-                    glassSample.record {
+                    railSample.record {
                         translate(delta.x, delta.y) { drawLayer(source) }
                     }
-                    glassSample.renderEffect = glassBlur
+                    railSample.renderEffect = railBlur
                     drawRect(glassTint)
-                    drawLayer(glassSample)
+                    drawLayer(railSample)
                 }
             })
 
-        // Layer 3 & 4: Lighting, bevels, opposing white glints, and magnified/dispersed tab items.
+        // Layer 3: SukiSU crystal-clear magnified water droplet — samples (raw SHARP unblurred page + railLayer)
+        // through the 7-band dispersive Lens.kt shader (10.dp/14.dp, depthEffect=true, chromaticAberration=0.5),
+        // then applies exact SukiSU onDrawSurface (0.03 neutral) + InnerShadow(8.dp, 0.15) with zero muddy smudges.
+        Box(Modifier.matchParentSize().graphicsLayer {
+            val drop = lens()
+            translationX = maxPull.toPx() * pull
+            alpha = if (drop.pressure > .001f) 1f else if (priming) .004f else 0f
+        }.drawWithCache {
+            val aperture = Path()
+            onDrawWithContent {
+                val eff = effectiveLens()
+                if (eff.pressure <= .001f || size.width < 1f || size.height < 1f) return@onDrawWithContent
+                val drop = lens()
+                val p = drop.pressure
+                val r = eff.onBackdrop(size, density)
+                val radius = CornerRadius(min(r.width, r.height) / 2)
+                aperture.reset()
+                aperture.addRoundRect(RoundRect(r, radius))
+                val hasLiveBackdrop = blurEnabled && backdrop.layer != null && railLayer != null
+                clipPath(aperture) {
+                    if (hasLiveBackdrop) {
+                        this@onDrawWithContent.drawContent()
+                    } else {
+                        drawRect(glassTint.copy(alpha = .84f), r.topLeft, r.size)
+                    }
+                    if (p > .001f) {
+                        // SukiSU FloatingBottomBar line 504: subtle 3% neutral wash (yields crisp ~247 center).
+                        drawRect(Color.Black.copy(alpha = .03f * p), r.topLeft, r.size)
+                        // SukiSU FloatingBottomBar lines 508-512: silky 8.dp neutral InnerShadow (0.15 alpha),
+                        // shifted slightly downward (+1.5.dp) to reproduce SukiSU's ~227 top / ~240 side / ~247 center.
+                        val shadowAlpha = .15f * p
+                        if (innerShadowLayer != null) {
+                            val inset = 28.dp.roundToPx()
+                            val layerW = size.width.roundToInt() + inset * 2
+                            val layerH = size.height.roundToInt() + inset * 2
+                            val yShift = 1.5.dp.toPx() * p
+                            innerShadowLayer.alpha = shadowAlpha
+                            innerShadowLayer.record(
+                                androidx.compose.ui.unit.Density(density, fontScale),
+                                layoutDirection,
+                                IntSize(layerW, layerH),
+                            ) {
+                                translate(inset.toFloat(), inset.toFloat()) {
+                                    translate(0f, yShift) {
+                                        clipPath(aperture, ClipOp.Difference) {
+                                            drawRect(
+                                                Color.Black,
+                                                topLeft = Offset(-inset.toFloat(), -inset.toFloat() - yShift),
+                                                size = Size(layerW.toFloat(), layerH.toFloat() + yShift),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            translate(-inset.toFloat(), -inset.toFloat()) { drawLayer(innerShadowLayer) }
+                        } else {
+                            for (step in 1..3) {
+                                drawRoundRect(
+                                    Color.Black,
+                                    r.topLeft,
+                                    r.size,
+                                    radius,
+                                    alpha = shadowAlpha * .24f,
+                                    style = Stroke((step * 2.4f).dp.toPx()),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }.graphicsLayer {
+            val eff = effectiveLens()
+            val source = if (blurEnabled) backdrop.layer else null
+            renderEffect = if (source != null && railLayer != null && eff.pressure >= .001f) {
+                shaders?.droplet?.effect(size, density, eff, accent)
+            } else null
+        }.drawBehind {
+            val eff = effectiveLens()
+            if (eff.pressure <= .001f || size.width < 1f || size.height < 1f) return@drawBehind
+            val source = if (blurEnabled) backdrop.layer else null
+            if (source != null && railLayer != null) {
+                val pullPx = maxPull.toPx() * pull
+                val delta = backdrop.origin - barBoxOrigin - Offset(pullPx, 0f)
+                drawRect(glassTint)
+                // Draw RAW SHARP unblurred page behind, then the frosted 64dp rail on top:
+                // exact equivalent of SukiSU combinedBackdrop so overhangs refract razor-sharp page text!
+                translate(delta.x, delta.y) { drawLayer(source) }
+                drawLayer(railLayer)
+            }
+        })
+
+        // Layer 4 & 5: Touch gesture host, SukiSU BloomStroke specular rims, and magnified tab items.
         Box(Modifier.fillMaxSize().padding(12.dp).pointerInput(tabsCount, rtl) {
             awaitEachGesture {
                 val first = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -262,8 +392,6 @@ fun JellyFloatingBottomBar(
         }.graphicsLayer {
             translationX = maxPull.toPx() * pull
         }) {
-            // 1:1 port of Ceromis _GlassLighting (rail inner bevel, idle neutral pill,
-            // droplet top/bottom inner shadow bevel, and opposing pure-white radial glints).
             Box(Modifier.matchParentSize().drawWithCache {
                 val rail = Rect(Offset.Zero, size)
                 val railClip = Path().apply { addRoundRect(RoundRect(rail, CornerRadius(size.height / 2))) }
@@ -278,15 +406,15 @@ fun JellyFloatingBottomBar(
                     val lensLight = angle + PI.toFloat() / 2
                     mask.reset()
                     mask.addRoundRect(RoundRect(rect, radius))
-                    // The rim of the bar must not cross the expanded lens.
+                    // Base rail specular bevel (clipped outside the expanded droplet).
                     clipPath(railClip) {
                         clipPath(mask, ClipOp.Difference) {
                             val bevelRect = rail.deflate(.5.dp.toPx())
                             drawRoundRect(
                                 Brush.verticalGradient(
-                                    0f to Color.White.copy(if (dark) .31f else .92f),
-                                    .48f to Color.White.copy(if (dark) .13f else .50f),
-                                    1f to if (dark) Color(0x30FFFFFF) else Color(0x160D1924),
+                                    0f to Color.White.copy(if (dark) .28f else .90f),
+                                    .48f to Color.White.copy(if (dark) .12f else .46f),
+                                    1f to if (dark) Color(0x28FFFFFF) else Color(0x14000000),
                                 ),
                                 topLeft = bevelRect.topLeft,
                                 size = bevelRect.size,
@@ -297,96 +425,27 @@ fun JellyFloatingBottomBar(
                             glint(rail, railLight + PI.toFloat(), .30f, 1.2f, false, false)
                         }
                     }
+                    // Idle selected tab neutral pill (exact SukiSU 0.10 alpha).
                     drawRoundRect(
                         if (dark) Color.White else Color.Black,
                         rect.topLeft,
                         rect.size,
                         radius,
-                        alpha = .11f * (1f - p),
+                        alpha = .10f * (1f - p),
                     )
+                    // SukiSU iosIndicatorSpecular: 1.dp crisp pure-white rim + 2.0.dp inner bloom
+                    // sitting right along the droplet's outer edge over the silky 8.dp InnerShadow.
                     if (p > .001f) {
-                        // SukiSU FloatingBottomBar: neutral body tint + 8dp 360-degree inner shadow
-                        // plus localized neutral-gray contrast pockets in light mode so pure-white
-                        // specular highlights pop cleanly without introducing any color cast.
+                        val edge = rect.deflate(.6.dp.toPx())
+                        val edgeRadius = CornerRadius(min(edge.width, edge.height) / 2)
                         drawRoundRect(
-                            Color.Black,
-                            rect.topLeft,
-                            rect.size,
-                            radius,
-                            alpha = (if (dark) .03f else .04f) * p,
+                            Color.White.copy(alpha = (if (dark) .16f else .55f) * p),
+                            edge.topLeft,
+                            edge.size,
+                            edgeRadius,
+                            style = Stroke(1.dp.toPx()),
                         )
-                        clipPath(mask) {
-                            val shadowAlpha = (if (dark) .15f else .22f) * p
-                            if (innerShadowLayer != null && size.width >= 1f && size.height >= 1f) {
-                                val inset = 28.dp.roundToPx()
-                                val layerW = size.width.roundToInt() + inset * 2
-                                val layerH = size.height.roundToInt() + inset * 2
-                                innerShadowLayer.alpha = shadowAlpha
-                                innerShadowLayer.record(
-                                    androidx.compose.ui.unit.Density(density, fontScale),
-                                    layoutDirection,
-                                    IntSize(layerW, layerH),
-                                ) {
-                                    translate(inset.toFloat(), inset.toFloat()) {
-                                        clipPath(mask, ClipOp.Difference) {
-                                            drawRect(
-                                                Color.Black,
-                                                topLeft = Offset(-inset.toFloat(), -inset.toFloat()),
-                                                size = Size(layerW.toFloat(), layerH.toFloat()),
-                                            )
-                                        }
-                                    }
-                                }
-                                translate(-inset.toFloat(), -inset.toFloat()) { drawLayer(innerShadowLayer) }
-                            } else {
-                                for (step in 1..4) {
-                                    val strokeWidth = (step * 2.2f).dp.toPx()
-                                    drawRoundRect(
-                                        Color.Black,
-                                        rect.topLeft,
-                                        rect.size,
-                                        radius,
-                                        alpha = shadowAlpha * .22f,
-                                        style = Stroke(strokeWidth),
-                                    )
-                                }
-                            }
-                            if (!dark) {
-                                val primaryAnchor = rect.center + Offset(
-                                    cos(lensLight) * rect.width * .44f,
-                                    sin(lensLight) * rect.height * .42f,
-                                )
-                                drawRect(
-                                    Brush.radialGradient(
-                                        0f to Color.Black.copy(.14f * p),
-                                        .45f to Color.Black.copy(.07f * p),
-                                        1f to Color.Transparent,
-                                        center = primaryAnchor,
-                                        radius = rect.height * .62f,
-                                    ),
-                                    rect.topLeft,
-                                    rect.size,
-                                )
-                                val secondaryAngle = lensLight + PI.toFloat()
-                                val secondaryAnchor = rect.center + Offset(
-                                    cos(secondaryAngle) * rect.width * .44f,
-                                    sin(secondaryAngle) * rect.height * .42f,
-                                )
-                                drawRect(
-                                    Brush.radialGradient(
-                                        0f to Color.Black.copy(.10f * p),
-                                        .45f to Color.Black.copy(.05f * p),
-                                        1f to Color.Transparent,
-                                        center = secondaryAnchor,
-                                        radius = rect.height * .58f,
-                                    ),
-                                    rect.topLeft,
-                                    rect.size,
-                                )
-                            }
-                        }
                     }
-                    // Bloom extends outside both outlines, with a sharp pure-white reflection above it.
                     drawBloom(bloomLayer) {
                         clipPath(railClip) {
                             clipPath(mask, ClipOp.Difference) {
@@ -395,13 +454,15 @@ fun JellyFloatingBottomBar(
                             }
                         }
                         if (p > .001f) {
-                            glint(rect, lensLight, p, .82f, true, true)
-                            glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, true, true)
+                            clipPath(mask) {
+                                glint(rect, lensLight, p, .85f, true, true)
+                                glint(rect, lensLight + PI.toFloat(), p * .55f, .80f, true, true)
+                            }
                         }
                     }
                     if (p > .001f) {
-                        glint(rect, lensLight, p, .82f, false, true)
-                        glint(rect, lensLight + PI.toFloat(), p * .68f, .80f, false, true)
+                        glint(rect, lensLight, p, .85f, false, true)
+                        glint(rect, lensLight + PI.toFloat(), p * .55f, .80f, false, true)
                     }
                 }
             })
@@ -453,7 +514,7 @@ fun RowScope.JellyNavigationItem(icon: ImageVector, label: String, selected: Boo
     }
 }
 
-// 1:1 port of the two opposing pure-white radial highlights in Ceromis _GlassLighting.
+// Crisp edge-hugging pure-white radial specular glint (matches SukiSU BloomStroke dual-peak rim).
 private fun DrawScope.glint(
     rect: Rect,
     direction: Float,
@@ -463,18 +524,18 @@ private fun DrawScope.glint(
     lens: Boolean,
 ) {
     val light = rect.center + Offset(
-        cos(direction) * rect.width * .47f,
-        sin(direction) * rect.height * .46f,
+        cos(direction) * rect.width * .48f,
+        sin(direction) * rect.height * .48f,
     )
     val brush = Brush.radialGradient(
         0f to Color.White.copy(strength),
-        .30f to Color.White.copy(.78f * strength),
+        .32f to Color.White.copy(.78f * strength),
         1f to Color.White.copy(0f),
         center = light,
         radius = rect.height * spread,
     )
-    val edge = rect.deflate(1.2.dp.toPx())
-    val width = if (bloom) 2.8f else if (lens) 1.35f else 1f
+    val edge = rect.deflate((if (lens) .6f else 1.0f).dp.toPx())
+    val width = if (bloom) 2.6f else if (lens) 1.2f else 1.0f
     drawRoundRect(
         brush,
         edge.topLeft,
@@ -486,7 +547,6 @@ private fun DrawScope.glint(
 
 private fun DrawScope.drawBloom(layer: GraphicsLayer?, lights: DrawScope.() -> Unit) {
     if (layer == null) {
-        // Older Android releases have no RenderEffect. Use a soft, wider reflection.
         drawContext.canvas.saveLayer(Rect(Offset.Zero, size).inflate(12.dp.toPx()), Paint().apply { alpha = .30f })
         lights()
         drawContext.canvas.restore()

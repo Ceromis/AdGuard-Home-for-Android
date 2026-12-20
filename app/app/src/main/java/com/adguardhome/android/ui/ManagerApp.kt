@@ -230,7 +230,7 @@ fun AdGuardManager() {
     var predictiveCommit by remember { mutableStateOf(false) }
     val theme = LocalThemeSettings.current.value
     val activity = LocalActivity.current
-    val backdrop = rememberLayerBackdrop(theme.style == UiStyle.MIUIX && theme.blurBars)
+    val backdrop = rememberLayerBackdrop(theme.style == UiStyle.MIUIX && (theme.blurBars || theme.floatingBar))
     LaunchedEffect(subPage) {
         if (subPage != SubPage.NONE) {
             renderedSubPage = subPage
@@ -546,7 +546,7 @@ private fun ManagerBottomBar(pages: List<MainPage>, page: MainPage, onPage: (Mai
                     onSelected = { onPage(pages[it]) },
                     tabsCount = pages.size,
                     backdrop = backdrop,
-                    blurEnabled = settings.blurBars,
+                    blurEnabled = true,
                     modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
                 ) { index, selected ->
                     val item = pages[index]
