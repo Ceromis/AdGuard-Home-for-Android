@@ -207,47 +207,83 @@ echo "$(portable_date '+%Y-%m-%d %H:%M:%S') service supervisor started" >> "$DAT
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# bridge_running - 检查控制桥是否正在运行
-# 返回：0 = 运行中，1 = 未运行
-# 检查逻辑：PID 文件存在 -> 进程存在 -> 进程名称匹配
-# ------------------------------------------------------------------------------
-bridge_running() {
-  local pid
-  pid=$(state_get bridge_pid 2>/dev/null)
-  case "$pid" in
-    ''|*[!0-9]*|0) return 1 ;;                                   # PID 无效或占位 0
-  esac
-  # 仅使用 kill -0 判断存活。某些 Magisk hide / Zygisk 隐藏模式下读 /proc/$pid/comm
-  # 会返回空字符串,导致监督器误判桥已死并 fork 出新的 aghbridge,造成端口冲突与孤儿进程。
-  kill -0 "$pid" 2>/dev/null
+# Control bridge watchdog. Never use a saved PID alone to select a kill target.
+bridge_ticks=0
+bridge_backoff=0
+bridge_failures=0
+bridge_log() {
+  echo "$(portable_date '+%Y-%m-%d %H:%M:%S') $*" >> "$DATA_DIR/logs/bridge.log"
 }
-
-# ------------------------------------------------------------------------------
-# start_bridge - 启动控制桥
-# 功能：如果控制桥未运行，则启动它
-#       控制桥监听 127.0.0.1:3001，接受来自管理器 App 的控制命令
-# ------------------------------------------------------------------------------
-start_bridge() {
-  state_init || return 1
-  bridge_running && return 0                                     # 已运行则跳过
-  state_set bridge_pid 0
-  "$BRIDGE" 8>&- >> "$DATA_DIR/logs/bridge.log" 2>&1 &                # 后台启动控制桥
-  state_set bridge_pid "$!"                                      # 记录 PID
-  portable_sleep 1                                               # 等待进程启动
-  bridge_running                                                 # 验证是否成功启动
+bridge_owned() {
+  local comm
+  case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+  [ "/proc/$1/exe" -ef "$BRIDGE" ] || return 1
+  read -r comm < "/proc/$1/comm" 2>/dev/null && [ "$comm" = aghbridge ]
 }
-
-# ------------------------------------------------------------------------------
-# stop_bridge - 停止控制桥
-# 功能：发送 SIGTERM 信号停止控制桥进程
-# ------------------------------------------------------------------------------
+bridge_probe() {
+  local live
+  live=$("$BRIDGE" --probe 8>&- 2>/dev/null) || return 1
+  bridge_owned "$live" || return 1
+  if [ "$live" != "$1" ]; then
+    state_set bridge_pid "$live" || return 1
+    bridge_log "recovered listener pid=$live"
+  fi
+  bridge_ticks=5
+  bridge_failures=0
+  bridge_backoff=0
+}
 stop_bridge() {
   local pid
-  if bridge_running; then
-    pid=$(state_get bridge_pid 2>/dev/null)
-    case "$pid" in ''|*[!0-9]*|0) ;; *) agh_pid_matches "$pid" aghbridge && kill "$pid" 2>/dev/null ;; esac
+  pid=$(state_get bridge_pid 2>/dev/null)
+  if bridge_owned "$pid"; then
+    bridge_log "stopping listener pid=$pid"
+    kill "$pid" 2>/dev/null || :
   fi
   state_set bridge_pid 0
+}
+start_bridge() {
+  local pid child
+  if [ "$bridge_backoff" -gt 0 ]; then
+    bridge_backoff=$((bridge_backoff-1))
+    return 0
+  fi
+  pid=$(state_get bridge_pid 2>/dev/null)
+  if bridge_owned "$pid"; then
+    if [ "$bridge_ticks" -gt 0 ]; then
+      bridge_ticks=$((bridge_ticks-1))
+      return 0
+    fi
+    bridge_probe "$pid" && return 0
+    bridge_log "listener pid=$pid did not answer; confirming"
+    portable_sleep 1
+    bridge_probe "$pid" && return 0
+    # Recheck both ownership and module lifecycle before intervening.
+    module_present || return 1
+    if bridge_owned "$pid"; then
+      bridge_log "listener pid=$pid unresponsive; restarting bridge only"
+      kill "$pid" 2>/dev/null || :
+      portable_sleep 1
+      if bridge_owned "$pid"; then
+        kill -9 "$pid" 2>/dev/null || :
+        portable_sleep 1
+      fi
+    fi
+  else
+    # Stale PID, supervisor restart or a state file lost during an upgrade.
+    bridge_probe "$pid" && return 0
+    bridge_log "listener missing or stale pid=$pid"
+  fi
+  module_present || return 1
+  "$BRIDGE" 8>&- >> "$DATA_DIR/logs/bridge.log" 2>&1 &
+  child=$!
+  state_set bridge_pid "$child" || bridge_log "cannot persist pid=$child"
+  portable_sleep 1
+  bridge_probe "$(state_get bridge_pid 2>/dev/null)" && return 0
+  bridge_ticks=0
+  [ "$bridge_failures" -ge 4 ] || bridge_failures=$((bridge_failures+1))
+  bridge_backoff=$(( (1 << (bridge_failures-1)) - 1 ))
+  bridge_log "startup probe failed pid=$child failures=$bridge_failures"
+  return 1
 }
 
 # ==============================================================================

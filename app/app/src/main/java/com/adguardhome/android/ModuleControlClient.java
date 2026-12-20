@@ -58,7 +58,7 @@ public final class ModuleControlClient {
             }
             return result;
         }
-        return lastAuthFailure;
+        return new Result(lastAuthFailure.code, "控制桥认证失败，请配套更新模块和管理器并重启设备");
     }
 
     private Socket connectBridge() throws IOException {
@@ -69,7 +69,11 @@ public final class ModuleControlClient {
                 return s;
             } catch (IOException e) {
                 s.close();
-                if (attempt == 1) throw new IOException("本机控制桥 3001 无法连接，请检查模块运行状态", e);
+                if (attempt == 1) {
+                    String reason = e instanceof java.net.SocketTimeoutException ? "连接超时"
+                            : e instanceof java.net.ConnectException ? "连接被拒绝" : "连接失败";
+                    throw new IOException("本机控制桥 3001 " + reason + "，请检查模块状态", e);
+                }
                 android.os.SystemClock.sleep(200);
             }
         }
@@ -77,7 +81,9 @@ public final class ModuleControlClient {
 
     private Result executeWithToken(String action, String argument, String token) throws IOException {
         try (Socket socket = connectBridge()) {
-            socket.setSoTimeout(180000);
+            // Keep long operations (e.g. plugin installation) on their original deadline.
+            boolean quick = "status".equals(action) || "port-get".equals(action);
+            socket.setSoTimeout(quick ? 5000 : 180000);
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
             writer.write(PROTOCOL);
             writer.write(' ');
@@ -110,6 +116,8 @@ public final class ModuleControlClient {
             int count;
             while ((count = reader.read(buffer)) != -1) output.append(buffer, 0, count);
             return new Result(code, output.toString());
+        } catch (java.net.SocketTimeoutException timeout) {
+            throw new IOException("控制桥响应超时，请刷新确认执行结果", timeout);
         }
     }
 

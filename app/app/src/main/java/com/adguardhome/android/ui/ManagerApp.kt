@@ -138,7 +138,23 @@ private val DEFAULT_ALLOW_FILTERS = listOf(
     FilterEntry("GOODBYEADS", "https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt", 0, true, 1721861844L),
     FilterEntry("Ceromis 放行", "$CEROMIS_RULES/allow.txt", 0, true, 1797552002L),
 )
-private data class Dashboard(val running: Boolean, val protection: Boolean, val total: Long, val blocked: Long, val pauseUntil: Long = 0L) {
+private enum class LinkState { CONNECTING, READY, UNAVAILABLE }
+
+private data class Dashboard(val running: Boolean, val protection: Boolean, val total: Long, val blocked: Long, val pauseUntil: Long = 0L,
+    val link: LinkState = LinkState.READY, val hasStats: Boolean = false,
+    val hasProtection: Boolean = false, val statsFresh: Boolean = false,
+) {
+    val title: String get() = when (link) {
+        LinkState.CONNECTING -> "正在连接模块"
+        LinkState.UNAVAILABLE -> "连接异常，运行状态未知"
+        LinkState.READY -> if (running) "广告拦截正在运行" else "AdGuard Home 已停止"
+    }
+    val statsLabel: String get() = when {
+        !hasStats -> "最近 24 小时 · 暂无数据"
+        !statsFresh || link != LinkState.READY -> "最近 24 小时 · 上次读取"
+        else -> "最近 24 小时"
+    }
+    val canControl: Boolean get() = link == LinkState.READY && running && hasProtection
     val rate: Double get() = if (total == 0L) 0.0 else blocked * 100.0 / total
 }
 
@@ -554,7 +570,7 @@ private fun OverviewPage(active: Boolean) {
     val scope = rememberCoroutineScope()
     val statePrefs = remember { context.getSharedPreferences("manager_state", 0) }
     val theme = LocalThemeSettings.current.value
-    var dashboard by remember { mutableStateOf(Dashboard(false, false, 0, 0)) }
+    var dashboard by remember { mutableStateOf(Dashboard(false, false, 0, 0, link = LinkState.CONNECTING)) }
     var message by remember { mutableStateOf("正在连接模块") }
     var busy by remember { mutableStateOf(false) }
     var customPauseDialog by remember { mutableStateOf(false) }
@@ -571,9 +587,13 @@ private fun OverviewPage(active: Boolean) {
         suspend fun fetch(): Result<Dashboard> = withContext(Dispatchers.IO) { runCatching {
             val statusResult = control.execute("status")
             if (statusResult.code != 0) throw IOException(statusResult.output.trim().ifBlank { "模块控制桥返回状态码 ${statusResult.code}" })
-            val running = statusResult.output.contains("running")
+            val running = when (statusResult.output.trim()) {
+                "running", "running (iptables fallback)" -> true
+                "stopped" -> false
+                else -> throw IOException("控制桥返回了未知的服务状态")
+            }
             if (!running) {
-                Dashboard(false, false, 0, 0)
+                dashboard.copy(running = false, protection = false, link = LinkState.READY, statsFresh = false, hasProtection = false, pauseUntil = pauseUntil)
             } else {
                 // 状态接口在部分 AGH 版本或服务刚重启时可能返回 404,逐一探测备用路径;
                 // 单个接口失败时保留上一次成功数据,不再把整页误判为模块不可用。
@@ -581,6 +601,8 @@ private fun OverviewPage(active: Boolean) {
                 if (status == null) status = api.tryGet("/control/status.json")
                 var stats = api.tryGet("/control/stats")
                 if (stats == null) stats = api.tryGet("/control/stats.json")
+                status = status?.takeIf { it.has("protection_enabled") }
+                stats = stats?.takeIf { it.has("num_dns_queries") && it.has("num_blocked_filtering") }
                 if (status == null && stats == null) throw IOException("AdGuard Home API 暂不可用")
                 Dashboard(
                     true,
@@ -588,12 +610,14 @@ private fun OverviewPage(active: Boolean) {
                     stats?.optLong("num_dns_queries") ?: dashboard.total,
                     stats?.optLong("num_blocked_filtering") ?: dashboard.blocked,
                     status?.let { pauseDeadline(it, pauseUntil) } ?: pauseUntil,
+                    hasStats = stats != null || dashboard.hasStats,
+                    hasProtection = status != null, statsFresh = stats != null,
                 )
             }
         } }
         val result = try {
             var result = fetch()
-            if (result.isFailure) {
+            if (result.exceptionOrNull()?.message == "AdGuard Home API 暂不可用") {
                 // 端口可能已被修改，先从控制桥读 AdGuardHome.yaml 的实际端口再重试一次。
                 syncApiPortFromBridge()
                 result = fetch()
@@ -609,7 +633,11 @@ private fun OverviewPage(active: Boolean) {
                 message = if (it.running) "服务运行中" else "服务已停止"
                 true
             },
-            onFailure = { message = friendlyError(it); false },
+            onFailure = {
+                dashboard = dashboard.copy(link = LinkState.UNAVAILABLE)
+                message = friendlyError(it)
+                false
+            },
         )
     }
     fun reload() = scope.launch { refreshDashboard() }
@@ -627,6 +655,7 @@ private fun OverviewPage(active: Boolean) {
         reload()
     }
     fun setProtection(enabled: Boolean, durationMillis: Long = 0L) = scope.launch {
+        if (!dashboard.canControl) return@launch
         val result = withContext(Dispatchers.IO) { runCatching { api.post("/control/protection", JSONObject().put("enabled", enabled).put("duration", durationMillis)) } }
         result.onSuccess {
             pauseUntil = when {
@@ -685,6 +714,9 @@ private fun OverviewPage(active: Boolean) {
         }
     }
     val protectionStatus = when {
+        dashboard.link != LinkState.READY -> "等待重新连接后确认保护状态"
+        !dashboard.running -> "服务已停止"
+        !dashboard.hasProtection -> "暂时无法获取保护状态"
         dashboard.protection -> "保护已开启"
         pauseUntil == Long.MAX_VALUE || pauseUntil == 0L -> "保护已暂停，直到手动恢复"
         else -> "保护已暂停，剩余 ${formatPauseRemaining((pauseUntil - now).coerceAtLeast(0L))}"
@@ -706,7 +738,7 @@ private fun OverviewPage(active: Boolean) {
         PageList {
         item {
             ManagerCard(
-                if (dashboard.running) "广告拦截正在运行" else "AdGuard Home 已停止",
+                dashboard.title,
                 message,
             ) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -719,12 +751,12 @@ private fun OverviewPage(active: Boolean) {
         // AGH 的 /control/stats 在 statistics.interval=1d 下返回的是「最近 24 小时」
         // 的滚动小时桶（桶 23 = 当前小时），不是本地自然日。标题按实际语义写，
         // 避免跨零点不归零被当成计数错误。
-        item { SectionLabel("最近 24 小时") }
+        item { SectionLabel(dashboard.statsLabel) }
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatCard("查询", dashboard.total.toString(), Modifier.weight(1f))
-                StatCard("已拦截", dashboard.blocked.toString(), Modifier.weight(1f))
-                StatCard("拦截率", "%.1f%%".format(dashboard.rate), Modifier.weight(1f))
+                StatCard("查询", if (dashboard.hasStats) dashboard.total.toString() else "—", Modifier.weight(1f))
+                StatCard("已拦截", if (dashboard.hasStats) dashboard.blocked.toString() else "—", Modifier.weight(1f))
+                StatCard("拦截率", if (dashboard.hasStats) "%.1f%%".format(dashboard.rate) else "—", Modifier.weight(1f))
             }
         }
         item { SectionLabel("服务控制") }
@@ -755,25 +787,25 @@ private fun OverviewPage(active: Boolean) {
                 Switch(
                     checked = dashboard.protection,
                     onCheckedChange = { enabled -> setProtection(enabled, 0L) },
-                    enabled = dashboard.running,
+                    enabled = dashboard.canControl,
                 )
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PauseDurationButton("5 分钟", 300_000L, dashboard.running, ::setProtection, Modifier.weight(1f))
-                PauseDurationButton("30 分钟", 1_800_000L, dashboard.running, ::setProtection, Modifier.weight(1f))
+                PauseDurationButton("5 分钟", 300_000L, dashboard.canControl, ::setProtection, Modifier.weight(1f))
+                PauseDurationButton("30 分钟", 1_800_000L, dashboard.canControl, ::setProtection, Modifier.weight(1f))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PauseDurationButton("1 小时", 3_600_000L, dashboard.running, ::setProtection, Modifier.weight(1f))
-                PauseDurationButton("3 小时", 10_800_000L, dashboard.running, ::setProtection, Modifier.weight(1f))
+                PauseDurationButton("1 小时", 3_600_000L, dashboard.canControl, ::setProtection, Modifier.weight(1f))
+                PauseDurationButton("3 小时", 10_800_000L, dashboard.canControl, ::setProtection, Modifier.weight(1f))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PauseDurationButton("12 小时", 43_200_000L, dashboard.running, ::setProtection, Modifier.weight(1f))
-                PauseDurationButton("24 小时", 86_400_000L, dashboard.running, ::setProtection, Modifier.weight(1f))
+                PauseDurationButton("12 小时", 43_200_000L, dashboard.canControl, ::setProtection, Modifier.weight(1f))
+                PauseDurationButton("24 小时", 86_400_000L, dashboard.canControl, ::setProtection, Modifier.weight(1f))
             }
             OutlinedButton(
                 onClick = { customPauseError = null; customPauseDialog = true },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = dashboard.running,
+                enabled = dashboard.canControl,
             ) { Icon(Icons.Rounded.Schedule, null); Spacer(Modifier.width(7.dp)); Text("自定义时间") }
         } }
         }
@@ -845,13 +877,13 @@ private fun MiuixOverviewContent(
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         MiuixIcon(
-                            if (dashboard.running) Icons.Rounded.VerifiedUser else Icons.Rounded.PowerOff,
+                            if (dashboard.link != LinkState.READY) Icons.Rounded.SyncProblem else if (dashboard.running) Icons.Rounded.VerifiedUser else Icons.Rounded.PowerOff,
                             null,
                             Modifier.padding(end = 10.dp),
-                            tint = if (dashboard.running) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            tint = if (dashboard.link == LinkState.READY && dashboard.running) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
                         Column(Modifier.weight(1f)) {
-                            MiuixText(if (dashboard.running) "广告拦截正在运行" else "AdGuard Home 已停止", style = MiuixTheme.textStyles.title4)
+                            MiuixText(dashboard.title, style = MiuixTheme.textStyles.title4)
                             MiuixText(message, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, style = MiuixTheme.textStyles.body2)
                         }
                     }
@@ -863,13 +895,13 @@ private fun MiuixOverviewContent(
                 }
             }
         }
-        item { SmallTitle("最近 24 小时") }
+        item { SmallTitle(dashboard.statsLabel) }
         item {
             MiuixCard(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 18.dp)) {
-                    MiuixOverviewMetric("查询", dashboard.total.toString(), Modifier.weight(1f))
-                    MiuixOverviewMetric("已拦截", dashboard.blocked.toString(), Modifier.weight(1f))
-                    MiuixOverviewMetric("拦截率", "%.1f%%".format(dashboard.rate), Modifier.weight(1f))
+                    MiuixOverviewMetric("查询", if (dashboard.hasStats) dashboard.total.toString() else "—", Modifier.weight(1f))
+                    MiuixOverviewMetric("已拦截", if (dashboard.hasStats) dashboard.blocked.toString() else "—", Modifier.weight(1f))
+                    MiuixOverviewMetric("拦截率", if (dashboard.hasStats) "%.1f%%".format(dashboard.rate) else "—", Modifier.weight(1f))
                 }
             }
         }
@@ -895,6 +927,7 @@ private fun MiuixOverviewContent(
                 SwitchPreference(
                     title = "过滤保护",
                     summary = protectionStatus,
+                    enabled = dashboard.canControl,
                     startAction = { MiuixIcon(Icons.Rounded.Shield, null, Modifier.padding(end = 6.dp)) },
                     checked = dashboard.protection,
                     onCheckedChange = { setProtection(it, 0L) },
@@ -905,18 +938,18 @@ private fun MiuixOverviewContent(
             MiuixCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MiuixTextButton("5 分钟", { setProtection(false, 300_000L) }, Modifier.weight(1f), enabled = dashboard.running)
-                        MiuixTextButton("30 分钟", { setProtection(false, 1_800_000L) }, Modifier.weight(1f), enabled = dashboard.running)
+                        MiuixTextButton("5 分钟", { setProtection(false, 300_000L) }, Modifier.weight(1f), enabled = dashboard.canControl)
+                        MiuixTextButton("30 分钟", { setProtection(false, 1_800_000L) }, Modifier.weight(1f), enabled = dashboard.canControl)
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MiuixTextButton("1 小时", { setProtection(false, 3_600_000L) }, Modifier.weight(1f), enabled = dashboard.running)
-                        MiuixTextButton("3 小时", { setProtection(false, 10_800_000L) }, Modifier.weight(1f), enabled = dashboard.running)
+                        MiuixTextButton("1 小时", { setProtection(false, 3_600_000L) }, Modifier.weight(1f), enabled = dashboard.canControl)
+                        MiuixTextButton("3 小时", { setProtection(false, 10_800_000L) }, Modifier.weight(1f), enabled = dashboard.canControl)
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MiuixTextButton("12 小时", { setProtection(false, 43_200_000L) }, Modifier.weight(1f), enabled = dashboard.running)
-                        MiuixTextButton("24 小时", { setProtection(false, 86_400_000L) }, Modifier.weight(1f), enabled = dashboard.running)
+                        MiuixTextButton("12 小时", { setProtection(false, 43_200_000L) }, Modifier.weight(1f), enabled = dashboard.canControl)
+                        MiuixTextButton("24 小时", { setProtection(false, 86_400_000L) }, Modifier.weight(1f), enabled = dashboard.canControl)
                     }
-                    MiuixTextButton("自定义时间", onClick = openCustomPause, modifier = Modifier.fillMaxWidth(), enabled = dashboard.running, colors = MiuixButtonDefaults.textButtonColorsPrimary())
+                    MiuixTextButton("自定义时间", onClick = openCustomPause, modifier = Modifier.fillMaxWidth(), enabled = dashboard.canControl, colors = MiuixButtonDefaults.textButtonColorsPrimary())
                 }
             }
         }

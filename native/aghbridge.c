@@ -40,6 +40,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 
 /* ==============================================================================
  * 常量定义
@@ -797,6 +798,14 @@ static void handle_client(int fd) {
         return;
     }
 
+    // Supervisor liveness only. No token, arguments or command dispatch.
+    if (strcmp(request, "AGH-PING") == 0) {
+        char pong[48];
+        int len = snprintf(pong, sizeof(pong), "AGH-PONG %d\n", (int)getppid());
+        send_all(fd, pong, (size_t)len);
+        return;
+    }
+
     /* 解析请求字段：协议、令牌、操作、可选参数。严格 3 或 4 个字段，拒绝多余尾部字段。 */
     cursor = request;
     n1 = next_token(&cursor, request_protocol, sizeof(request_protocol));
@@ -872,7 +881,34 @@ static void handle_client(int fd) {
  *   - 白名单限制可执行的操作
  *   - 子进程隔离，单个请求崩溃不影响主进程
  */
-int main(void) {
+static void bridge_event(const char *event, int error) {
+    time_t now = time(NULL);
+    struct tm local;
+    char stamp[32] = "?";
+    if (localtime_r(&now, &local)) strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+    fprintf(stderr, "%s aghbridge pid=%d port=%d %s errno=%d %s\n",
+            stamp, (int)getpid(), BRIDGE_PORT, event, error, error ? strerror(error) : "");
+}
+
+// Bound the entire round trip even if an unrelated listener stalls the read.
+static int probe(void) {
+    alarm(2);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 1;
+    struct sockaddr_in addr = {.sin_family=AF_INET, .sin_port=htons(BRIDGE_PORT),
+                               .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    char reply[48], extra;
+    int pid;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+        send_all(fd, "AGH-PING\n", 9) != 0 || read_request(fd, reply, sizeof(reply)) ||
+        sscanf(reply, "AGH-PONG %d%c", &pid, &extra) != 1 || pid < 2) return 1;
+    printf("%d\n", pid);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--probe")) return probe();
+    if (argc != 1) return 64;
     int server;
     int reuse = 1;
     struct sockaddr_in address;
@@ -886,7 +922,7 @@ int main(void) {
 
     /* 创建 TCP socket */
     server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (server < 0) return 1;
+    if (server < 0) { bridge_event("socket failed", errno); return 1; }
 
     /* 设置 SO_REUSEADDR 允许快速重启 */
     setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
@@ -897,28 +933,34 @@ int main(void) {
     address.sin_port = htons(BRIDGE_PORT);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(server, (struct sockaddr *) &address, sizeof(address)) != 0) {
+        bridge_event("bind failed", errno);
         close(server);
         return 2;
     }
 
     /* 开始监听 */
     if (listen(server, 32) != 0) {
+        bridge_event("listen failed", errno);
         close(server);
         return 3;
     }
 
+    bridge_event("listening", 0);
     /* 主循环：接受连接并处理 */
     for (;;) {
         int client = accept4(server, NULL, NULL, SOCK_CLOEXEC);
         if (client < 0) {
             if (errno == EINTR) continue;                      /* 被信号中断，重试 */
+            bridge_event("accept failed", errno);
             sleep(1);
             continue;
         }
 
         /* fork 子进程处理客户端请求 */
         pid_t worker = fork();
+        if (worker < 0) bridge_event("fork failed", errno);
         if (worker == 0) {
+            prctl(PR_SET_NAME, "agh-worker", 0, 0, 0);
             signal(SIGCHLD, SIG_DFL);                          /* 子进程恢复默认处理 */
             close(server);                                     /* 关闭监听 socket */
             handle_client(client);                             /* 处理请求 */
