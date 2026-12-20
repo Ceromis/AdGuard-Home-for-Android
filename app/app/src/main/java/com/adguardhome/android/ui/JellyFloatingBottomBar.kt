@@ -91,6 +91,7 @@ fun JellyFloatingBottomBar(
     val stretch by animateFloatAsState(speed, spring(.65f, 310f), label = "lens stretch")
     val light = rememberGlassLight()
     val bloomLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
+    val innerShadowLayer = if (supportsBarBlur()) rememberGraphicsLayer() else null
     val glassSample = if (supportsBarBlur()) rememberGraphicsLayer() else null
     var barBoxOrigin by remember { mutableStateOf(Offset.Zero) }
     val screenDensity = androidx.compose.ui.platform.LocalDensity.current
@@ -101,9 +102,12 @@ fun JellyFloatingBottomBar(
             BlurEffect(sigma, sigma, TileMode.Clamp)
         } else null
     }
-    DisposableEffect(bloomLayer, screenDensity) {
+    DisposableEffect(bloomLayer, innerShadowLayer, screenDensity) {
         val radius = with(screenDensity) { 2.3.dp.toPx() }
         bloomLayer?.renderEffect = BlurEffect(radius, radius, TileMode.Decal)
+        // SukiSU FloatingBottomBar InnerShadow radius = 8.dp.
+        val innerRadius = with(screenDensity) { 8.dp.toPx() }
+        innerShadowLayer?.renderEffect = BlurEffect(innerRadius, innerRadius, TileMode.Clamp)
         onDispose { }
     }
     val surface = MaterialTheme.colorScheme.surface
@@ -301,17 +305,86 @@ fun JellyFloatingBottomBar(
                         alpha = .11f * (1f - p),
                     )
                     if (p > .001f) {
-                        // Ceromis _GlassLighting lines 678-692: pure neutral top/bottom inner bevel
-                        // defining the raised dome without muddying or tinting the glass body.
-                        val bevel = Brush.verticalGradient(
-                            0f to Color.Black.copy(.10f * p),
-                            .20f to Color.Transparent,
-                            .72f to Color.Transparent,
-                            1f to Color.Black.copy(.035f * p),
-                            startY = rect.top,
-                            endY = rect.bottom,
+                        // SukiSU FloatingBottomBar: neutral body tint + 8dp 360-degree inner shadow
+                        // plus localized neutral-gray contrast pockets in light mode so pure-white
+                        // specular highlights pop cleanly without introducing any color cast.
+                        drawRoundRect(
+                            Color.Black,
+                            rect.topLeft,
+                            rect.size,
+                            radius,
+                            alpha = (if (dark) .03f else .04f) * p,
                         )
-                        drawRoundRect(bevel, rect.topLeft, rect.size, radius)
+                        clipPath(mask) {
+                            val shadowAlpha = (if (dark) .15f else .22f) * p
+                            if (innerShadowLayer != null && size.width >= 1f && size.height >= 1f) {
+                                val inset = 28.dp.roundToPx()
+                                val layerW = size.width.roundToInt() + inset * 2
+                                val layerH = size.height.roundToInt() + inset * 2
+                                innerShadowLayer.alpha = shadowAlpha
+                                innerShadowLayer.record(
+                                    androidx.compose.ui.unit.Density(density, fontScale),
+                                    layoutDirection,
+                                    IntSize(layerW, layerH),
+                                ) {
+                                    translate(inset.toFloat(), inset.toFloat()) {
+                                        clipPath(mask, ClipOp.Difference) {
+                                            drawRect(
+                                                Color.Black,
+                                                topLeft = Offset(-inset.toFloat(), -inset.toFloat()),
+                                                size = Size(layerW.toFloat(), layerH.toFloat()),
+                                            )
+                                        }
+                                    }
+                                }
+                                translate(-inset.toFloat(), -inset.toFloat()) { drawLayer(innerShadowLayer) }
+                            } else {
+                                for (step in 1..4) {
+                                    val strokeWidth = (step * 2.2f).dp.toPx()
+                                    drawRoundRect(
+                                        Color.Black,
+                                        rect.topLeft,
+                                        rect.size,
+                                        radius,
+                                        alpha = shadowAlpha * .22f,
+                                        style = Stroke(strokeWidth),
+                                    )
+                                }
+                            }
+                            if (!dark) {
+                                val primaryAnchor = rect.center + Offset(
+                                    cos(lensLight) * rect.width * .44f,
+                                    sin(lensLight) * rect.height * .42f,
+                                )
+                                drawRect(
+                                    Brush.radialGradient(
+                                        0f to Color.Black.copy(.14f * p),
+                                        .45f to Color.Black.copy(.07f * p),
+                                        1f to Color.Transparent,
+                                        center = primaryAnchor,
+                                        radius = rect.height * .62f,
+                                    ),
+                                    rect.topLeft,
+                                    rect.size,
+                                )
+                                val secondaryAngle = lensLight + PI.toFloat()
+                                val secondaryAnchor = rect.center + Offset(
+                                    cos(secondaryAngle) * rect.width * .44f,
+                                    sin(secondaryAngle) * rect.height * .42f,
+                                )
+                                drawRect(
+                                    Brush.radialGradient(
+                                        0f to Color.Black.copy(.10f * p),
+                                        .45f to Color.Black.copy(.05f * p),
+                                        1f to Color.Transparent,
+                                        center = secondaryAnchor,
+                                        radius = rect.height * .58f,
+                                    ),
+                                    rect.topLeft,
+                                    rect.size,
+                                )
+                            }
+                        }
                     }
                     // Bloom extends outside both outlines, with a sharp pure-white reflection above it.
                     drawBloom(bloomLayer) {
