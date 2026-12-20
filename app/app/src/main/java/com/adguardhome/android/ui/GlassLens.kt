@@ -2,8 +2,8 @@
 package com.adguardhome.android.ui
 
 import android.graphics.RuntimeShader
-import android.os.Build
 import android.hardware.*
+import android.os.Build
 import android.view.Surface
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.*
@@ -47,7 +47,7 @@ internal fun rememberGlassLight(): State<Float> {
                 val weight = if (event.sensor.type == Sensor.TYPE_GRAVITY) 1f else .22f
                 x += (event.values[0] - x) * weight
                 y += (event.values[1] - y) * weight
-                val angle = if (x*x + y*y < 1f) -PI.toFloat() / 2 else when (view.display?.rotation) {
+                val angle = if (x * x + y * y < 1f) -PI.toFloat() / 2 else when (view.display?.rotation) {
                     Surface.ROTATION_90 -> atan2(x, y)
                     Surface.ROTATION_180 -> atan2(y, -x)
                     Surface.ROTATION_270 -> atan2(-x, -y)
@@ -80,22 +80,34 @@ internal class GlassShaders(val tabs: LensFilter, val backdrop: LensFilter) {
 // Keep API 33 symbols isolated from the legacy verifier.
 @RequiresApi(33)
 private class AgslFilter(private val content: Boolean) : LensFilter {
-    private val shader = RuntimeShader(COMMON + if (content) ICONS else BACKDROP)
+    private val shader = RuntimeShader(if (content) ICONS_SHADER else BACKDROP_SHADER)
     override fun effect(size: Size, density: Float, lens: GlassLens, accent: Color): RenderEffect? {
-        if (size.width <= 8 * density || size.height <= 0 || lens.pressure < .001f) return null
-        val rect = if (content) lens.rect(size, density) else lens.onBackdrop(size, density)
-        shader.setFloatUniform("drop", rect.center.x, rect.center.y, rect.width / 2, rect.height / 2)
-        shader.setFloatUniform("press", lens.pressure)
-        shader.setFloatUniform("dp", density)
+        if (size.width <= 8 * density || size.height <= 0) return null
         if (content) {
+            if (lens.pressure < .001f) return null
+            val rect = lens.rect(size, density)
+            shader.setFloatUniform("drop", rect.center.x, rect.center.y, rect.width / 2, rect.height / 2)
+            shader.setFloatUniform("press", lens.pressure)
+            shader.setFloatUniform("dp", density)
             shader.setFloatUniform("slot", (size.width - 8 * density) / lens.count)
             shader.setFloatUniform("accent", accent.red, accent.green, accent.blue)
+        } else {
+            val margin = (12 * density).roundToInt().toFloat()
+            val halfW = max(1f, size.width / 2f - margin)
+            val halfH = max(1f, size.height / 2f - margin)
+            val rect = lens.onBackdrop(size, density)
+            shader.setFloatUniform("bounds", size.width, size.height)
+            shader.setFloatUniform("bar", size.width / 2f, size.height / 2f, halfW, halfH)
+            shader.setFloatUniform("drop", rect.center.x, rect.center.y, rect.width / 2, rect.height / 2)
+            shader.setFloatUniform("press", lens.pressure)
+            shader.setFloatUniform("dp", density)
         }
         return android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "image").asComposeRenderEffect()
     }
 }
 
-private const val COMMON = """
+// 1:1 AGSL port of Ceromis/liquid-glass-tab-all-android shaders/nav_content.frag.
+private const val ICONS_SHADER = """
 uniform shader image;
 uniform float4 drop;
 uniform float press;
@@ -115,8 +127,6 @@ half4 main(float2 p) {
     float2 shift = dir * (14.0 * dp * press * bend);
     float2 split = shift * (q.x * q.y / (drop.z * drop.w));
     float mask = 1.0 - smoothstep(-0.75, 0.75, d);
-"""
-private const val ICONS = """
     float tab = floor((p.x - 4.0 * dp) / slot);
     float2 center = float2(4.0 * dp + (tab + 0.5) * slot, drop.y);
     float2 src = center + (p - center - shift) / (1.0 + 0.20 * press);
@@ -126,18 +136,66 @@ private const val ICONS = """
     return mix(base, half4(float3(a) - (float3(1.0) - accent) * coverage, a), mask * press);
 }
 """
-private const val BACKDROP = """
-    float2 src = drop.xy + (p - drop.xy - shift) / (1.0 + 0.06 * press);
-    half4 mid = image.eval(src);
-    half4 warm = image.eval(src - split * 0.5);
-    half4 cool = image.eval(src + split * 0.5);
-    half3 rgb = half3(
-        mix(mid.r, warm.r, half(0.85)),
-        (warm.g + half(2.0) * mid.g + cool.g) * half(0.25),
-        mix(mid.b, cool.b, half(0.85))
-    );
-    half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
-    rgb = clamp(mix(half3(luma), rgb, half(1.12)), half3(0.0), half3(mid.a));
-    return mix(base, half4(rgb, mid.a), half(mask));
+
+// 1:1 AGSL port of Ceromis/liquid-glass-tab-all-android shaders/nav_backdrop.frag.
+private const val BACKDROP_SHADER = """
+uniform shader image;
+uniform float2 bounds;
+uniform float4 bar;
+uniform float4 drop;
+uniform float press;
+uniform float dp;
+
+float3 capsule(float2 local, float2 halfSize) {
+    float radius = min(halfSize.x, halfSize.y);
+    float2 span = max(halfSize - float2(radius), float2(0.0));
+    float2 normal = local - clamp(local, -span, span);
+    float dist = length(normal);
+    return float3(dist - radius, normal / max(dist, 0.01));
+}
+
+float lensBend(float signedDistance, float bevel) {
+    float rim = clamp(1.0 + signedDistance / max(bevel, 0.01), 0.0, 1.0);
+    return 1.0 - sqrt(max(1.0 - rim * rim, 0.0));
+}
+
+half4 sampleClamped(float2 pt) {
+    return image.eval(clamp(pt, float2(0.5), bounds - float2(0.5)));
+}
+
+half4 main(float2 p) {
+    float2 dropletSample = p;
+    float2 dispersion = float2(0.0);
+    if (press > 0.001 && drop.z > 0.0 && drop.w > 0.0) {
+        float2 dropPoint = p - drop.xy;
+        float3 profile = capsule(dropPoint, drop.zw);
+        if (profile.x <= 0.0) {
+            float bevel = 10.0 * dp * press;
+            float bend = lensBend(profile.x, bevel);
+            float2 normal = normalize(profile.yz + dropPoint / max(length(dropPoint), 0.01) + float2(0.0001));
+            float2 offset = normal * (14.0 * dp * press * bend);
+            dropletSample -= offset;
+            float corner = clamp(dropPoint.x * dropPoint.y / (drop.z * drop.w), -1.0, 1.0);
+            dispersion = offset * (0.5 * corner);
+        }
+    }
+    float3 barProfile = capsule(dropletSample - bar.xy, bar.zw);
+    float baseAmount = 24.0 * dp;
+    float baseBend = lensBend(barProfile.x, baseAmount);
+    float2 focused = dropletSample - barProfile.yz * (baseAmount * baseBend);
+
+    half4 glass = sampleClamped(focused);
+    if (dot(dispersion, dispersion) > 0.04) {
+        half4 warm = sampleClamped(focused - dispersion);
+        half4 cool = sampleClamped(focused + dispersion);
+        glass.rgb = half3(
+            mix(glass.r, warm.r, half(0.85)),
+            (warm.g + half(2.0) * glass.g + cool.g) * half(0.25),
+            mix(glass.b, cool.b, half(0.85))
+        );
+    }
+    half luma = dot(glass.rgb, half3(0.2126, 0.7152, 0.0722));
+    glass.rgb = clamp(mix(half3(luma), glass.rgb, half(1.12)), half3(0.0), half3(glass.a));
+    return glass;
 }
 """
