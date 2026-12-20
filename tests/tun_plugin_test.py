@@ -5,7 +5,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 dist = root / "dist"
 plugin = dist / "AGH-Mihomo-1.0.0-arm64.zip"
-main = dist / "AdGuardHome-Android-v1.2.10-beta4.zip"
+main = dist / "AdGuardHome-Android-v1.2.10-beta5.zip"
 digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
 with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
     assert m.testzip() is None and z.testzip() is None
