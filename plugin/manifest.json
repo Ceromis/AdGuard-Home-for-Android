@@ -1,0 +1,13 @@
+{
+  "id": "tun",
+  "name": "Mihomo",
+  "version": "1.0.0",
+  "api": 1,
+  "abi": "arm64-v8a",
+  "core": "v1.19.35",
+  "file": "AGH-Mihomo-1.0.0-arm64.zip",
+  "sha256": "05b83001af7d088e7fb9388c639cef9226a6bcb4c65d145b886e9b27fe2d75af",
+  "size": 29201677,
+  "minModuleVersionCode": 1210009,
+  "signature": "r2E3uRO89aF+cIzaU/EjoFsOGOYSJFGkKEMsnVli5tDCY9AuyqTEdi7dGafczuief3ELISpzoudgQ9wS3Yz7W38NIxw64WSqX6uyKoqAd1Y2NPzbgzhlbB4/40VKVd3lvy4e957bL8BglbWIHs+sWE58cJrNmwHRWpokBqj00YxoRxCSIDmDmXbO1bM+fDjOM+VKtvRzYM1JKJT5FDKfVbwwtBvuGq+VrGqNFELbJJNEpKjAMrnG9RjZ5QcMB8l1qXLfuxp9Z6aNlGgP5TbyqyVSBL6d2+cUR37Q8zRRARTHygpT5YEdl7KXpIcojwTYFnchCZV04/wCujPkpSNauzckxIZqZORrslI3l9Vdf93Uvs3D355j5tzR+0bgVGORg/JNMrPJEoyb57+aBAB5gh88Q3m8g56WW6Db/6nvsGpcH1ZjQXdgaJjcr01tBWLDxR63I7gMnavBWOSQq5fM6knM/HLOD2wSM/iJSxaTLMOBF5ih8yVkSTuf+h1/7Y++"
+}

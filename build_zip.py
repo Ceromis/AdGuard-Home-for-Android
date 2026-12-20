@@ -8,7 +8,7 @@ replaced by the freshly copied release version.
 """
 import os
 import sys
-import hashlib
+import json
 import zipfile
 
 def add(zf, path, arcname, mode):
@@ -17,7 +17,13 @@ def add(zf, path, arcname, mode):
     zi.external_attr = (mode & 0xFFFF) << 16
     zi.date_time = (2026, 12, 18, 0, 0, 0)
     with open(path, "rb") as f:
-        zf.writestr(zi, f.read())
+        data = f.read()
+    # Android executes these via the shebang, including extensionless scripts.
+    if data.startswith(b"#!") or arcname == "module.prop":
+        data = data.replace(b"\r\n", b"\n")
+        if b"\r" in data:
+            raise ValueError("Unexpected carriage return in " + arcname)
+    zf.writestr(zi, data)
 
 def main():
     if len(sys.argv) != 5:
@@ -53,7 +59,9 @@ def main():
         add(zf, module_prop, "module.prop", 0o644)
         add(zf, app_apk, "system/etc/agh-dns-helper.apk", 0o644)
     project = os.path.dirname(os.path.abspath(module_dir))
-    plugin_zip = os.path.join(os.path.dirname(output_zip), "AGH-Mihomo-1.0.0-arm64.zip")
+    with open(os.path.join(project, "plugin", "plugin.json"), encoding="utf-8") as src:
+        plugin_version = json.load(src)["version"]
+    plugin_zip = os.path.join(os.path.dirname(output_zip), f"AGH-Mihomo-{plugin_version}-arm64.zip")
     with zipfile.ZipFile(plugin_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in ("plugin.json", "agh-api-1"):
             add(zf, os.path.join(project, "plugin", name), name, 0o644)
@@ -69,10 +77,6 @@ def main():
                     full = os.path.join(root, name)
                     rel = os.path.relpath(full, module_dir).replace(os.sep, "/")
                     add(zf, full, rel, 0o644)
-    with open(plugin_zip, "rb") as src:
-        digest = hashlib.sha256(src.read()).hexdigest()
-    with zipfile.ZipFile(output_zip, "a") as zf:
-        zf.writestr("tun.sha256", digest + "\n")
     print("packed: %s" % plugin_zip)
     print("packed: %s" % output_zip)
     return 0

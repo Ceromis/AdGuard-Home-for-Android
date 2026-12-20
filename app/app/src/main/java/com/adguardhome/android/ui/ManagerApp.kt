@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import android.net.Uri
 import android.util.Base64
 import android.widget.Toast
+import com.adguardhome.android.TunManifest
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -1508,16 +1509,16 @@ private fun FiltersPage(active: Boolean) {
 }
 
 private data class StorePlugin(
-    val id: String, val name: String, val version: String, val description: String,
-    val icon: ImageVector, val size: String, val file: String,
+    val id: String, val name: String, val description: String,
+    val icon: ImageVector,
     val statusAction: String, val installAction: String, val removeAction: String,
     val dataDescription: String,
 )
 
 // Entries bind to explicit, allowlisted bridge actions. No executable paths come from the network.
 private val pluginCatalog = listOf(
-    StorePlugin("tun", "Mihomo 代理", "1.0.0", "订阅管理、节点测速、规则分流和 TUN 代理",
-        Icons.Rounded.NearMe, "27.8 MiB", "AGH-Mihomo-1.0.0-arm64.zip",
+    StorePlugin("tun", "Mihomo 代理", "订阅管理、节点测速、规则分流和 TUN 代理",
+        Icons.Rounded.NearMe,
         "plugin-status", "plugin-install", "plugin-remove", "订阅、节点、规则、设置、缓存和专用日志"),
 )
 
@@ -1532,6 +1533,23 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
     var pending by remember { mutableStateOf<StorePlugin?>(null) }
     var localId by rememberSaveable { mutableStateOf("") }
     val busy = working != null
+    var generation by remember { mutableIntStateOf(0) }
+    var latest by remember { mutableStateOf<TunManifest?>(null) }
+    var installed by remember { mutableStateOf("") }
+    var catalogError by remember { mutableStateOf<String?>(null) }
+    val cache = remember { java.io.File(context.filesDir, "tun-catalog.json") }
+    LaunchedEffect(generation, states["tun"]) {
+        installed = if (states["tun"] == "ready") withContext(Dispatchers.IO) {
+            runCatching { requireControlSuccess(ModuleControlClient().execute("plugin-version")).output.trim() }.getOrDefault("")
+        } else ""
+        val fetched = withContext(Dispatchers.IO) {
+            runCatching { TunManifest.fetch().also { cache.writeText(it.raw) } }
+        }
+        latest = fetched.getOrNull() ?: withContext(Dispatchers.IO) {
+            runCatching { TunManifest.parse(cache.readText(), Int.MAX_VALUE) }.getOrNull()
+        }
+        catalogError = if (fetched.isSuccess) null else if (latest != null) "网络不可用或清单无效，显示上次验证的版本" else "无法获取有效的插件清单，请刷新重试"
+    }
     val managedStates = setOf("ready", "invalid", "residual")
     val entries = pluginCatalog.filter {
         (!managed || states[it.id] in managedStates) &&
@@ -1549,9 +1567,12 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                     if (remove) {
                         requireControlSuccess(client.execute(entry.removeAction))
                     } else {
+                        val manifest = if (uri == null) TunManifest.fetch().also { cache.writeText(it.raw) }
+                            else latest ?: throw IOException("请先联网获取签名清单")
+                        val proof = java.io.File(context.filesDir, "agh-tun.json")
                         val archive = java.io.File(context.filesDir, "agh-${entry.id}.zip")
                         val conn = if (uri != null) null else java.net.URL(
-                            "https://raw.githubusercontent.com/Ceromis/AdGuard-Home-for-Android/main/${entry.id}/${entry.file}"
+                            TunManifest.ROOT + manifest.file
                         ).openConnection() as javax.net.ssl.HttpsURLConnection
                         try {
                             conn?.apply {
@@ -1576,13 +1597,17 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                                     }
                                 }
                             }
+                            manifest.verify(archive)
+                            proof.writeText(manifest.raw)
                             requireControlSuccess(client.execute(entry.installAction))
                         } finally {
                             conn?.disconnect()
                             archive.delete()
+                            proof.delete()
                         }
                     }
                 }
+                generation++
                 message = if (remove) "已移除插件及全部插件数据" else "${entry.name} 安装完成"
             } catch (e: IOException) {
                 message = e.message ?: "操作失败"
@@ -1619,9 +1644,10 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                 FilterChip(selected = !managed, onClick = { managed = false }, label = { Text("全部") })
                 FilterChip(selected = managed, onClick = { managed = true }, label = { Text("已安装") })
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = refresh, enabled = !busy) { Icon(Icons.Rounded.Refresh, "刷新插件状态") }
+                IconButton(onClick = { refresh(); generation++ }, enabled = !busy) { Icon(Icons.Rounded.Refresh, "刷新插件状态") }
             }
         }
+        catalogError?.let { hint -> item { Text(hint, color = MaterialTheme.colorScheme.error) } }
         if (entries.isEmpty()) item { ManagerCard(if (query.isNotBlank()) "没有匹配的插件" else "暂无已安装插件") }
         items(entries, key = { it.id }) { entry ->
             val state = states[entry.id]
@@ -1636,7 +1662,7 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                         }
                         Column(Modifier.weight(1f)) {
                             Text(entry.name, style = MaterialTheme.typography.titleMedium)
-                            Text("v${entry.version} · ${entry.size}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(latest?.let { "云端 v" + it.version + " · %.1f MiB".format(it.size / 1048576.0) } ?: "GitHub 插件", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (state in managedStates) {
                             OutlinedButton(enabled = !busy, onClick = { pending = entry }) {
@@ -1647,12 +1673,15 @@ private fun PluginsPage(states: Map<String, String>, refresh: () -> Unit) {
                         }
                     }
                     Text(entry.description, style = MaterialTheme.typography.bodyMedium)
+                    if (state == "ready" && installed.isNotBlank() && latest?.newerThan(installed) == true) {
+                        Button(enabled = !busy, onClick = { change(entry) }) { Text("更新插件 · 保留订阅与设置") }
+                    }
                     if (working == entry.id) {
                         if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
                         else LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
                     Text(when (state) {
-                        "ready" -> "已安装 · 卸载时将自动停止代理"
+                        "ready" -> "已安装 " + installed + " · 卸载时将自动停止代理"
                         "residual" -> "已卸载 · 保留有旧版订阅或设置"
                         "invalid" -> "插件不完整，请卸载后重新安装"
                         "offline" -> "未连接到主模块，请检查后刷新"

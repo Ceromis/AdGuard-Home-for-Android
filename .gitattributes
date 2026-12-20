@@ -6,6 +6,10 @@
 *.ps1 text eol=crlf
 *.jar binary
 *.aar binary
+module/system/bin/agh* text eol=lf
+module/system/bin/aghrun binary
+module/system/bin/aghuid binary
+module/module.prop text eol=lf
 module/system/bin/AdGuardHome binary
 module/system/bin/aghbridge binary
 

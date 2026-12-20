@@ -1934,6 +1934,7 @@ case "$1" in
   proxy-subscription-set) proxy_control subscription-set "$2" ;;
   proxy-subscription-apply) proxy_control subscription-apply "$2" ;;
   proxy-subscription-delete) proxy_control subscription-delete ;;
+  plugin-version) [ "$(plugin_status)" = ready ] && sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' "$BOX_DIR/plugin.json" ;;
   plugin-status) plugin_status ;;
   plugin-install|plugin-remove) . "$MODDIR/system/bin/aghplugins" || exit 1; plugin_action "$1" ;;
   box-start) box_control start ;;

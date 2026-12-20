@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Invoked by aghctl with its control lock held. Only accept the pinned artifact.
+# Invoked by aghctl with its control lock held. Verify signed catalog data in the root-owned staging directory.
 plugin_action() (
   umask 077
   base=$DATA_DIR/plugins
@@ -36,18 +36,25 @@ plugin_action() (
     exit 0
   fi
   [ "$1" = plugin-install ] || exit 64
-  [ "$(plugin_status)" != ready ] || exit 0
+  installed=
+  if [ "$(plugin_status)" = ready ]; then
+    installed=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' "$BOX_DIR/plugin.json")
+    [ -n "$installed" ] || { echo "无法识别已安装版本"; exit 1; }
+  fi
   src=/data/user/0/com.adguardhome.android.standard/files/agh-tun.zip
   [ -f "$src" ] && [ ! -L "$src" ] || { echo "读取失败，请在主用户下安装插件"; exit 1; }
   stage=$(mktemp -d "$base/.stage.XXXXXX") || exit 1
   trap 'rm -rf "$stage"' EXIT
   mkdir "$stage/content" || exit 1
   dd if="$src" of="$stage/plugin.zip" bs=65536 count=769 2>/dev/null || exit 1
-  expected=$(cat "$MODDIR/tun.sha256") || exit 1
-  actual=$(sha256sum "$stage/plugin.zip") || exit 1
-  [ "${#expected}" = 64 ] && [ "${actual%% *}" = "$expected" ] || {
-    echo "插件校验失败，请下载与当前主模块配套的 ZIP"; exit 1
-  }
+  proof=${src%.zip}.json
+  [ -f "$proof" ] && [ ! -L "$proof" ] || { echo "缺少签名清单"; exit 1; }
+  dd if="$proof" of="$stage/manifest.json" bs=8193 count=1 2>/dev/null || exit 1
+  version=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop")
+  set -- "$stage/manifest.json" "$stage/plugin.zip" "$version"
+  [ -z "$installed" ] || set -- "$@" "$installed"
+  CLASSPATH="$MODDIR/system/etc/agh-dns-helper.apk" /system/bin/app_process /system/bin com.adguardhome.android.TunManifest "$@" > "$stage/version" 2>/dev/null ||
+    { echo "插件签名、版本或兼容性校验失败，请刷新市场或更新主模块"; exit 1; }
   if command -v unzip >/dev/null 2>&1; then
     unzip -oq "$stage/plugin.zip" -d "$stage/content" || exit 1
   elif [ -x /data/adb/magisk/busybox ]; then
@@ -62,14 +69,35 @@ plugin_action() (
   done
   [ -s "$stage/content/proxy/config.yaml" ] && [ -f "$stage/content/agh-api-1" ] || exit 1
   "$stage/content/bin/mihomo" -v >/dev/null || { echo "Mihomo 无法在当前设备运行"; exit 1; }
+  declared=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' "$stage/content/plugin.json")
+  [ -n "$declared" ] && [ "$declared" = "$(cat "$stage/version")" ] || { echo "插件版本不一致"; exit 1; }
   sh "$MODDIR/system/bin/aghtun" "$stage/content" "$DATA_DIR" ||
     { echo "代理配置验证失败，已保留原配置"; exit 1; }
-  if [ -d "$BOX_DIR" ]; then mv "$BOX_DIR" "$stage/old" || exit 1; fi
-  # An earlier bundled installation may have left a stale start request.
-  rm -f "$DATA_DIR/proxy/run/desired" || exit 1
-  if ! mv "$stage/content" "$BOX_DIR"; then
-    [ ! -d "$stage/old" ] || mv "$stage/old" "$BOX_DIR"
+  resume=0
+  if [ -n "$installed" ]; then
+    status=$("$BOX_CTL" status) || exit 1
+    if echo "$status" | grep -q '^running=1$'; then
+      "$BOX_CTL" stop >/dev/null || { echo "停止失败，已保留原插件"; exit 1; }
+      resume=1
+    fi
+  fi
+  if [ -d "$BOX_DIR" ] && ! mv "$BOX_DIR" "$stage/old"; then
+    [ "$resume" = 0 ] || "$BOX_CTL" start >/dev/null
     exit 1
   fi
-  plugin_status
+  if mv "$stage/content" "$BOX_DIR" && [ "$(plugin_status)" = ready ] &&
+     { [ "$resume" = 0 ] || "$BOX_CTL" start >/dev/null; }; then
+    echo ready
+    exit 0
+  fi
+  if [ -d "$BOX_DIR" ]; then
+    [ "$resume" = 0 ] || "$BOX_CTL" stop >/dev/null
+    mv "$BOX_DIR" "$stage/failed" || { trap - EXIT; echo "请检查插件目录，已保留备份"; exit 1; }
+  fi
+  if [ -d "$stage/old" ]; then
+    mv "$stage/old" "$BOX_DIR" || { trap - EXIT; echo "旧插件保存在 $stage/old"; exit 1; }
+    [ "$resume" = 0 ] || "$BOX_CTL" start >/dev/null
+  fi
+  echo "插件安装失败，请检查原插件状态"
+  exit 1
 )

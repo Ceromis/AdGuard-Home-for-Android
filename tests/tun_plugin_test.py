@@ -1,15 +1,22 @@
 """Check the two artifacts and simulate the shell install in a disposable directory."""
-import hashlib, os, shutil, subprocess, tempfile, zipfile
+import hashlib, json, os, shutil, subprocess, tempfile, zipfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 dist = root / "dist"
-plugin = dist / "AGH-Mihomo-1.0.0-arm64.zip"
+manifest = json.loads((root / "plugin/manifest.json").read_text())
+plugin = dist / manifest["file"]
 main = dist / "AdGuardHome-Android-v1.2.10-beta6.zip"
 digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
 with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
+    for package in (m, z):
+        for name in package.namelist():
+            with package.open(name) as src:
+                if src.read(2) == b"#!" or name == "module.prop":
+                    assert b"\r" not in package.read(name), name
     assert m.testzip() is None and z.testzip() is None
-    assert m.read("tun.sha256").decode().strip() == digest
+    assert "tun.sha256" not in m.namelist()
+    assert digest == manifest["sha256"] and plugin.stat().st_size == manifest["size"]
     assert not any(n.startswith("proxy/") or n.endswith(("/aghrun", "/mihomo", "/aghbox")) for n in m.namelist())
     assert not {"module.prop", "customize.sh", "service.sh"}.intersection(z.namelist())
     assert {"bin/aghbox", "bin/mihomo", "bin/aghrun", "proxy/config.yaml", "plugin.json"} <= set(z.namelist())
@@ -23,7 +30,10 @@ with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
         raise SystemExit("Set TEST_SH to a POSIX shell")
     with tempfile.TemporaryDirectory(dir=dist) as folder:
         work = Path(folder)
-        (work/"tun.sha256").write_text(digest)
+        (work/"module.prop").write_bytes(m.read("module.prop"))
+        (work/"input.json").write_bytes((root/"plugin/manifest.json").read_bytes())
+        (work/"expected").write_text(digest)
+        (work/"ver").write_text(manifest["version"])
         shutil.copyfile(plugin,work/"good.zip")
         body = m.read("system/bin/aghplugins").decode().replace("/data/user/0/com.adguardhome.android.standard/files/agh-tun.zip","input.zip")
         # No Android or ARM execution on the desktop. Stub only tool availability and the version probe.
@@ -32,6 +42,9 @@ with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
         body = body.replace('sh "$MODDIR/system/bin/aghtun" "$stage/content" "$DATA_DIR"', 'true')
         body = body.replace('"$BOX_CTL" stop', 'sh ./mock-stop')
         (work/"mock-stop").write_bytes(b'test ! -f data/fail || exit 1\nrm -f data/proxy/run/desired\n')
+        # Substitute only the Android app_process verifier in this desktop test.
+        body = body.replace('/system/bin/app_process /system/bin com.adguardhome.android.TunManifest', 'mock_verify')
+        body = body.replace('status=$("$BOX_CTL" status)', 'status=running=0')
         (work/"install").write_bytes(body.encode())
         (work/"state").write_bytes(m.read("system/bin/aghstate"))
         if os.name == "nt":
@@ -50,7 +63,11 @@ MODDIR=.
 . ./state
 . ./install
 sha256sum() { python -c 'import sys,hashlib;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
-dd() { cp input.zip "${2#of=}"; }
+mock_verify() {
+    [ "$(sha256sum "$2")" = "$(cat expected)" ] && [ "$4" != "$(cat ver)" ] || return 1
+    cat ver
+}
+dd() { cp "${1#if=}" "${2#of=}"; }
 unzip() { python -m zipfile -e "$2" "$4"; }
 [ "$(plugin_status)" = missing ] || exit 1
 echo invalid > input.zip
@@ -64,6 +81,10 @@ echo remove > data/proxy/config.yaml
 mkdir -p data/logs data/proxy-compat data/plugins/other data/work
 touch data/proxy/subscriptions.tsv data/logs/proxy.log data/logs/mihomo.log
 touch data/proxy-compat/subscription.url data/logs/proxy-compat.log data/plugins/other/keep data/work/dns-apps.list
+plugin_action plugin-install && exit 15
+echo '{"version":"0.9.0"}' > data/plugins/tun/plugin.json
+plugin_action plugin-install || exit 16
+[ -f data/proxy/subscriptions.tsv ] && [ -f data/proxy/config.yaml ] || exit 17
 touch data/proxy/run/desired data/fail
 plugin_action plugin-remove && exit 6
 rm data/fail
