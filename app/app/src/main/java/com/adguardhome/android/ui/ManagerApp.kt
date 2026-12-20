@@ -13,8 +13,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -584,8 +582,6 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean, openApps: () -> 
     var customPauseDialog by remember { mutableStateOf(false) }
     var customPauseHours by rememberSaveable { mutableIntStateOf(0) }
     var customPauseMinutes by rememberSaveable { mutableIntStateOf(30) }
-    var customPauseSeconds by rememberSaveable { mutableIntStateOf(0) }
-    var customPauseError by remember { mutableStateOf<String?>(null) }
     var pauseUntil by remember { mutableLongStateOf(statePrefs.getLong("pause_until", 0L)) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var refreshing by remember { mutableStateOf(false) }
@@ -778,7 +774,7 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean, openApps: () -> 
             controls = controls,
             openApps = openApps,
             setProtection = { enabled, duration -> setProtection(enabled, duration) },
-            openCustomPause = { customPauseError = null; customPauseDialog = true },
+            openCustomPause = { customPauseDialog = true },
         )
     } else {
         PageList {
@@ -829,7 +825,7 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean, openApps: () -> 
                 PauseDurationButton("24 小时", 86_400_000L, dashboard.canControl, ::setProtection, Modifier.weight(1f))
             }
             OutlinedButton(
-                onClick = { customPauseError = null; customPauseDialog = true },
+                onClick = { customPauseDialog = true },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = dashboard.canControl,
             ) { Icon(Icons.Rounded.Schedule, null); Spacer(Modifier.width(7.dp)); Text("自定义时间") }
@@ -837,42 +833,16 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean, openApps: () -> 
         }
     }
     if (customPauseDialog) {
-        AlertDialog(
-            onDismissRequest = { customPauseDialog = false },
-            title = { Text("自定义暂停时间") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DurationWheel(customPauseHours, { customPauseHours = it; customPauseError = null }, "时", Modifier.weight(1f), 576)
-                        DurationWheel(customPauseMinutes, { customPauseMinutes = it; customPauseError = null }, "分", Modifier.weight(1f), 59)
-                        DurationWheel(customPauseSeconds, { customPauseSeconds = it; customPauseError = null }, "秒", Modifier.weight(1f), 59)
-                    }
-                    customPauseError?.let { ErrorText(it) }
-                }
+        CustomPauseSheet(
+            initialHours = customPauseHours.coerceIn(0, 23),
+            initialMinutes = customPauseMinutes.coerceIn(0, 59),
+            onDismiss = { customPauseDialog = false },
+            onConfirm = { duration, h, m ->
+                customPauseHours = h
+                customPauseMinutes = m
+                setProtection(false, duration)
+                customPauseDialog = false
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val hours = customPauseHours.toLong()
-                    val minutes = customPauseMinutes.toLong()
-                    val seconds = customPauseSeconds.toLong()
-                    if (minutes > 59L || seconds > 59L) {
-                        customPauseError = "分钟和秒数需在 0 到 59 之间"
-                        return@TextButton
-                    }
-                    val duration = (hours * 3_600L + minutes * 60L + seconds) * 1_000L
-                    if (duration <= 0L) {
-                        customPauseError = "暂停时间不能为 0"
-                        return@TextButton
-                    }
-                    if (duration > 24L * 24L * 3_600_000L) {
-                        customPauseError = "暂停时间最长为 24 天"
-                        return@TextButton
-                    }
-                    setProtection(false, duration)
-                    customPauseDialog = false
-                }) { Text("开始暂停") }
-            },
-            dismissButton = { TextButton({ customPauseDialog = false }) { Text("取消") } },
         )
     }
 }
@@ -2792,39 +2762,6 @@ private fun PauseDurationButton(
     setProtection: (Boolean, Long) -> Unit,
     modifier: Modifier = Modifier,
 ) = OutlinedButton({ setProtection(false, duration) }, modifier, enabled = enabled) { Text(label) }
-
-@Composable
-private fun DurationWheel(value: Int, changed: (Int) -> Unit, label: String, modifier: Modifier, max: Int) {
-    val latest by rememberUpdatedState(changed)
-    val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
-        AndroidView(
-            modifier = Modifier.fillMaxWidth().height(156.dp),
-            factory = { context ->
-                android.widget.NumberPicker(context).apply {
-                    minValue = 0
-                    maxValue = max
-                    wrapSelectorWheel = max == 59
-                    descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                    contentDescription = label
-                    setFormatter { it.toString().padStart(2, '0') }
-                    this.value = value
-                    setOnValueChangedListener { view, _, next ->
-                        latest(next)
-                        view.performHapticFeedback(if (android.os.Build.VERSION.SDK_INT >= 27)
-                            android.view.HapticFeedbackConstants.CLOCK_TICK else android.view.HapticFeedbackConstants.VIRTUAL_KEY)
-                        view.playSoundEffect(android.view.SoundEffectConstants.CLICK)
-                    }
-                }
-            },
-            update = {
-                if (android.os.Build.VERSION.SDK_INT >= 29) it.textColor = textColor
-                if (it.value != value) it.value = value
-            },
-        )
-    }
-}
 
 private fun formatPauseRemaining(duration: Long): String {
     val totalSeconds = ((duration + 999L) / 1_000L).coerceAtLeast(1L)
