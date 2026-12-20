@@ -1875,7 +1875,7 @@ export_logs() {
 }
 
 case "$1" in
-  start|stop|restart|rules|cleanup|recover|migrate|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|box-start|box-stop|box-restart|box-reload|box-config-set|box-subs-set|box-apps-set|box-rules-set|box-reset-config|logs-clean|logs-export|port-set)
+  start|stop|restart|rules|cleanup|recover|migrate|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|box-start|box-stop|box-restart|box-reload|box-config-set|box-sub-update|box-subs-set|box-apps-set|box-rules-set|box-reset-config|logs-clean|logs-export|port-set)
     mkdir -p "$DATA_DIR/logs" 2>/dev/null
     echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control action: $1" >> "$DATA_DIR/logs/control.log"
     ;;
@@ -1944,6 +1944,7 @@ case "$1" in
   box-config-get) box_control config-get ;;
   box-config-set) box_control config-set "$2" ;;
   box-subs-get) box_control subs-get ;;
+  box-sub-update) box_control sub-update "$2" ;;
   box-subs-set) box_control subs-set "$2" ;;
   box-apps-get) box_control apps-get ;;
   box-apps-set) box_control apps-set "$2" ;;

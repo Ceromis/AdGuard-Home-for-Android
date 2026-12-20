@@ -85,3 +85,58 @@ echo 'hot install/remove simulation passed'
 python -c 'from pathlib import Path; p=Path("data/plugins/tun/bin/aghbox"); Path("test-aghbox").write_bytes(p.read_bytes().replace(b"$MODDIR/system/bin/aghstate",b"./state").replace(b"[ -x ",b"[ -f "))'
 mkdir -p data/proxy/run""")
         subprocess.run([sh],cwd=work,input=script.encode(),check=True)
+
+# Exercise the actual guard against simulated controller and firewall results.
+with tempfile.TemporaryDirectory(dir=dist) as folder:
+    work = Path(folder)
+    shutil.copyfile(root/"module/system/bin/aghguard", work/"guard")
+    shutil.copyfile(root/"module/proxy/box.config", work/"box")
+    subprocess.run([sh], cwd=work, check=True, input=r"""
+. ./guard
+RUN_DIR=. BOX_CONFIG=box CONFIG_YAML=config.yaml SYNERGY_FILE=syn LOG_FILE=log
+AGHRUN_BIN=mock_api
+echo old > config.yaml
+echo active > syn
+ensure_proxy_dir() { :; }
+is_mihomo_running() { return 0; }
+is_agh_running() { return 0; }
+ensure_agh_dns_exempt_mihomo() { :; }
+agh_validate_profile() { return 0; }
+check_tproxy_support() { return 0; }
+mock_api() { echo reload >> events; }
+helper_call() {
+  echo "proxy_method=$6" > box
+  echo "$6" > config.yaml
+}
+enable_proxy_rules() { echo "$proxy_method" >> events; [ "$proxy_method" != MIXED ]; }
+cmd_stop() { echo stopped >> events; }
+load_box_config
+[ "$proxy_method" = TPROXY ] && [ "$tproxy_port" = 1536 ] || exit 1
+cmd_config_set TUN || exit 2
+[ "$(cat config.yaml)" = TUN ] || exit 3
+cmd_config_set MIXED && exit 4
+[ "$(cat config.yaml)" = TUN ] && [ "$(cat box)" = proxy_method=TUN ] || exit 5
+[ "$(cat events)" = "reload
+TUN
+reload
+MIXED
+reload
+TUN" ] || exit 6
+echo "inbound hot reload and rollback passed"
+command -v chmod >/dev/null || chmod() { [ -f "$2" ]; }
+mkdir -p proxies
+PROXY_DIR=. AGHRUN_BIN=mock_fetch
+ensure_proxy_dir() { :; }
+helper_call() {
+  [ "$1" = subs-fetch-profile ] && [ "$4" = 1 ] || return 1
+  echo feed-test.yaml
+}
+mock_fetch() { echo refreshed > "$5/feed-test.yaml"; while [ -d "$5" ]; do :; done; }
+portable_sleep() { python -c 'import time;time.sleep(0.05)'; }
+agh_fetch_sub 1 || exit 7
+[ "$(cat proxies/feed-test.yaml)" = refreshed ] || exit 8
+mock_fetch() { return 1; }
+agh_fetch_sub 1 && exit 9
+[ "$(cat proxies/feed-test.yaml)" = refreshed ] || exit 10
+echo "stopped subscription cache update and error preservation passed"
+""".encode())

@@ -63,6 +63,19 @@ public final class BuiltInProxyHelper {
                 subsSet(Paths.get(args[1]), Paths.get(args[2]), Paths.get(args[3]), args[4]);
                 System.out.println("saved");
                 break;
+            case "subs-fetch-profile":
+                requireArgs(args, 5);
+                SubscriptionEntry feed = readSubscriptions(Paths.get(args[1])).get(Integer.parseInt(args[3]));
+                String agent = readBoxConfig(Paths.get(args[2])).get("user_agent");
+                String file = feedFile(feed.url);
+                String profile = "mode: direct\ndns:\n  enable: false\nproxy-providers:\n  fetch:\n"
+                        + "    type: http\n    proxy: DIRECT\n    url: \"" + escapeDoubleQuoted(feed.url)
+                        + "\"\n    path: \"./" + file + "\"\n    header:\n      User-Agent:\n      - \""
+                        + escapeDoubleQuoted(agent == null || agent.isEmpty() ? DEFAULT_UA : agent)
+                        + "\"\nproxy-groups:\n  - name: preview\n    type: select\n    use: [fetch]\n";
+                writeAtomic(Paths.get(args[4]), profile);
+                System.out.println(file);
+                break;
             case "subs-sync":
                 requireArgs(args, 4);
                 subsSync(Paths.get(args[1]), Paths.get(args[2]), Paths.get(args[3]));
@@ -353,6 +366,17 @@ public final class BuiltInProxyHelper {
         writeAtomic(yamlPath, joinLines(lines));
     }
 
+    private static String feedFile(String url) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(url.getBytes(StandardCharsets.UTF_8));
+            StringBuilder name = new StringBuilder("feed-");
+            for (int i = 0; i < 16; i++) name.append(Integer.toHexString(256 + (digest[i] & 255)).substring(1));
+            return name + ".yaml";
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     static List<String> buildSubscriptionBlock(List<SubscriptionEntry> entries, String userAgent) {
         String ua = (userAgent == null || userAgent.trim().isEmpty()) ? DEFAULT_UA : userAgent.trim();
         List<SubscriptionEntry> active = new ArrayList<>();
@@ -405,11 +429,12 @@ public final class BuiltInProxyHelper {
             out.add("  \"" + id + "\":");
             out.add("    <<: *p");
             out.add("    override:");
-            if (!e.prefix.isEmpty()) {
-                out.add("      additional-prefix: \"" + escapeDoubleQuoted(e.prefix) + "\"");
+            String prefix = (active.size() > 1 ? "[" + (i + 1) + "] " : "") + e.prefix;
+            if (!prefix.isEmpty()) {
+                out.add("      additional-prefix: \"" + escapeDoubleQuoted(prefix) + "\"");
             }
             out.add("      <<: *proxy_fp");
-            out.add("    path: \"./proxies/" + id + ".yaml\"");
+            out.add("    path: \"./proxies/" + feedFile(e.url) + "\"");
             out.add("    url: \"" + escapeDoubleQuoted(e.url) + "\"");
         }
         return out;

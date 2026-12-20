@@ -71,3 +71,138 @@ check_tproxy_support() {
   "$tool" -w 2 -t mangle -X "$chain" 2>/dev/null
   return "$rc"
 }
+
+# One pass per load, without evaluating user-controlled configuration.
+load_box_config() {
+  local key value
+  proxy_method=TPROXY
+  proxy_mode=blacklist
+  ipv6=enable
+  enable_ap_proxy=true
+  ap_bypass_dns=223.5.5.5
+  auto_start=false
+  mixed_port=0
+  redir_port=7891
+  tproxy_port=1536
+  dns_port=1053
+  tun_device=agh_meta
+  allow_lan=false
+  user_agent="ClashMetaForAndroid/2.11.2.Meta"
+  [ -r "$BOX_CONFIG" ] || return 0
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    value=${value#\"}
+    value=${value%\"}
+    [ -n "$value" ] || continue
+    case "$key" in
+      proxy_method) proxy_method=$value ;;
+      proxy_mode) proxy_mode=$value ;;
+      ipv6) ipv6=$value ;;
+      enable_ap_proxy) enable_ap_proxy=$value ;;
+      ap_bypass_dns) ap_bypass_dns=$value ;;
+      auto_start) auto_start=$value ;;
+      mixed_port) mixed_port=$value ;;
+      redir_port) redir_port=$value ;;
+      tproxy_port) tproxy_port=$value ;;
+      dns_port) dns_port=$value ;;
+      tun_device) tun_device=$value ;;
+      allow_lan) allow_lan=$value ;;
+      user_agent) user_agent=$value ;;
+    esac
+  done < "$BOX_CONFIG"
+  return 0
+}
+
+# Convert only the old managed subscriptions section. Do not assume an
+# old positional cache still belongs to the current subscription URL.
+agh_migrate_feeds() {
+  [ -s "$SUBS_TSV" ] && grep -Fq './proxies/sub-' "$CONFIG_YAML" &&
+    grep -Fq '# >>> AGH_PROXY_SUBS_BEGIN >>>' "$CONFIG_YAML" || return 0
+  helper_call subs-sync "$SUBS_TSV" "$CONFIG_YAML" "$BOX_CONFIG" >> "$LOG_FILE" 2>&1 ||
+    log "subscription migration deferred"
+}
+
+# Reload listeners before changing interception. Keep the running resolver and
+# its backup in place if the DNS target did not change.
+agh_apply_inbound() {
+  load_box_config
+  if [ "$proxy_method" = TPROXY ] && ! check_tproxy_support "$IPTABLES"; then
+    helper_call enable-redir-fallback "$CONFIG_YAML" "$redir_port" >> "$LOG_FILE" 2>&1 || return 1
+  fi
+  agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1 || return 1
+  "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" PUT "/configs?force=true" "{\"path\":\"$CONFIG_YAML\"}" >> "$LOG_FILE" 2>&1 || return 1
+  enable_proxy_rules || return 1
+  if [ "$dns_port" = "$old_dns" ] && [ "$(cat "$SYNERGY_FILE" 2>/dev/null)" = active ] && is_agh_running; then
+    ensure_agh_dns_exempt_mihomo
+  else
+    apply_dns_mode
+  fi
+  return 0
+}
+
+cmd_config_set() (
+  umask 077
+  ensure_proxy_dir || exit 1
+  load_box_config
+  old_dns=$dns_port
+  tmp=$(mktemp -d "$RUN_DIR/change.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  cp "$BOX_CONFIG" "$tmp/box" && cp "$CONFIG_YAML" "$tmp/yaml" || exit 1
+  if ! helper_call config-set "$BOX_CONFIG" "$CONFIG_YAML" "$SUBS_TSV" "$APPS_LIST" "$1" >> "$LOG_FILE" 2>&1; then
+    mv -f "$tmp/box" "$BOX_CONFIG"
+    mv -f "$tmp/yaml" "$CONFIG_YAML"
+    echo "failed: 代理配置写入失败"
+    exit 1
+  fi
+  if is_mihomo_running && ! agh_apply_inbound; then
+    mv -f "$tmp/box" "$BOX_CONFIG" && mv -f "$tmp/yaml" "$CONFIG_YAML" || exit 1
+    if agh_apply_inbound; then
+      echo "failed: 切换失败，已恢复原配置"
+    else
+      cmd_stop >> "$LOG_FILE" 2>&1
+      echo "failed: 代理热重载失败，请检查配置后重新启动"
+    fi
+    exit 1
+  fi
+  echo saved
+)
+
+# A private, listener-free profile lets Mihomo validate the download using the
+# same subscription parser and UA even when traffic interception is off.
+agh_fetch_sub() (
+  umask 077
+  ensure_proxy_dir || exit 1
+  tmp=$(mktemp -d "$RUN_DIR/fetch.XXXXXX") || exit 1
+  child=
+  trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; rm -rf "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  file=$(helper_call subs-fetch-profile "$SUBS_TSV" "$BOX_CONFIG" "$1" "$tmp/config.yaml" 2>> "$LOG_FILE") || exit 1
+  case "$file" in feed-*.yaml) ;; *) exit 1 ;; esac
+  case "$file" in *[!a-z0-9.-]*) exit 1 ;; esac
+  [ ! -s "$CA_BUNDLE" ] || export SSL_CERT_FILE="$CA_BUNDLE"
+  "$AGHRUN_BIN" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$tmp" 8>&- 9>&- > "$tmp/log" 2>&1 &
+  child=$!
+  n=0
+  while [ "$n" -lt 120 ] && kill -0 "$child" 2>/dev/null; do
+    if [ -s "$tmp/$file" ]; then
+      kill "$child" 2>/dev/null
+      wait "$child" 2>/dev/null
+      child=
+      chmod 600 "$tmp/$file" && mv -f "$tmp/$file" "$PROXY_DIR/proxies/$file" || exit 1
+      echo updated
+      exit 0
+    fi
+    portable_sleep 0.2
+    n=$((n+1))
+  done
+  echo "failed: 订阅下载超时或格式无效，已保留原缓存"
+  exit 1
+)
+
+case "$0" in
+  */bin/aghbox)
+    if [ "$1" = sub-update ]; then
+      acquire_box_lock 20 sub-update || exit 75
+      agh_fetch_sub "$2"
+      exit $?
+    fi ;;
+esac

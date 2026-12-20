@@ -33,7 +33,7 @@ public final class ModuleControlClient {
         boolean requiresArgument = "apps-add".equals(action) || "apps-remove".equals(action) || "proxy-path-add".equals(action) || "proxy-path-delete".equals(action)
                 || "proxy-subscription-set".equals(action) || "proxy-subscription-apply".equals(action)
                 || "port-set".equals(action)
-                || "box-config-set".equals(action) || "box-subs-set".equals(action)
+                || "box-config-set".equals(action) || "box-subs-set".equals(action) || "box-sub-update".equals(action)
                 || "box-apps-set".equals(action) || "box-rules-set".equals(action)
                 || "box-api".equals(action);
         if (requiresArgument != (argument != null && !argument.isEmpty())) {
@@ -170,7 +170,7 @@ public final class ModuleControlClient {
                 || "box-restart".equals(action) || "box-reload".equals(action)
                 || "plugin-status".equals(action) || "plugin-install".equals(action) || "plugin-remove".equals(action) || "box-status".equals(action) || "box-config-get".equals(action)
                 || "box-config-set".equals(action) || "box-subs-get".equals(action)
-                || "box-subs-set".equals(action) || "box-apps-get".equals(action)
+                || "box-subs-set".equals(action) || "box-sub-update".equals(action) || "box-apps-get".equals(action)
                 || "box-apps-set".equals(action) || "box-rules-get".equals(action)
                 || "box-rules-set".equals(action) || "box-logs".equals(action)
                 || "box-check".equals(action) || "box-reset-config".equals(action)

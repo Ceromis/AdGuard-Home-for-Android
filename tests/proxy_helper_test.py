@@ -80,6 +80,25 @@ def check_helper_java() -> None:
         assert "sub-2" not in y and "sub2" not in y
         assert "additional-prefix: \"Main：\"" in y
 
+        # Refreshing a disabled feed must not activate it or start a listener.
+        profile = tmp_path / "preview.yaml"
+        cache = run_helper("subs-fetch-profile", str(subs_tsv), str(box_cfg), "1", str(profile))
+        preview = profile.read_text(encoding="utf-8")
+        assert re.fullmatch(r"feed-[0-9a-f]{32}\.yaml", cache)
+        assert cache in preview and "https://example.com/sub2" in preview and "token=abc" not in preview
+        assert "listen:" not in preview and "port:" not in preview and "tun:" not in preview
+        assert yaml_cfg.read_text(encoding="utf-8") == y
+        both = subs_payload.replace("\t0\t", "\t1\t")
+        def save_feeds(payload):
+            run_helper("subs-set", str(subs_tsv), str(yaml_cfg), str(box_cfg), b64(payload))
+            return yaml_cfg.read_text(encoding="utf-8")
+        multi = save_feeds(both)
+        assert 'additional-prefix: "[1] Main："' in multi and 'additional-prefix: "[2] "' in multi
+        assert '    - "sub-2"' in multi and cache in multi and cache not in y
+        single = save_feeds(both.splitlines()[1])
+        assert cache in single and "sub-2" not in single and "token=abc" not in single
+        assert save_feeds(subs_payload) == y
+
         # 2. Switch to TUN + whitelist + apps -> updates tun.enable, ports, include-package
         assert run_helper("apps-set", str(apps_list), str(yaml_cfg), str(box_cfg), b64("0:com.android.chrome\n999:com.tencent.mm\n")) == "saved"
         assert run_helper("config-set", str(box_cfg), str(yaml_cfg), str(subs_tsv), str(apps_list),

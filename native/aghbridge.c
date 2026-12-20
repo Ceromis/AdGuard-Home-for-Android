@@ -134,7 +134,7 @@ static int valid_action(const char *action) {
         "proxy-subscription", "proxy-subscription-set", "proxy-subscription-apply",
         "proxy-subscription-delete", "supervisor-start", "diagnose", "logs-clean", "logs-export", "port-set", "port-get",
         "plugin-status", "plugin-install", "plugin-remove", "box-start", "box-stop", "box-restart", "box-reload", "box-status",
-        "box-config-get", "box-config-set", "box-subs-get", "box-subs-set",
+        "box-config-get", "box-config-set", "box-subs-get", "box-subs-set", "box-sub-update",
         "box-apps-get", "box-apps-set", "box-rules-get", "box-rules-set",
         "box-logs", "box-check", "box-reset-config", "box-api"
     };
@@ -262,6 +262,8 @@ static int valid_argument(const char *action, const char *argument) {
         strcmp(action, "proxy-subscription-apply") == 0) {
         return argument_is_safe_subscription(argument);
     }
+    if (strcmp(action, "box-sub-update") == 0)
+        return strlen(argument) <= 5 && strspn(argument, "0123456789") == strlen(argument);
     if (strcmp(action, "box-config-set") == 0 ||
         strcmp(action, "box-subs-set") == 0 ||
         strcmp(action, "box-apps-set") == 0 ||
@@ -751,6 +753,7 @@ static int action_requires_argument(const char *action) {
            strcmp(action, "proxy-subscription-apply") == 0 ||
            strcmp(action, "apps-add") == 0 || strcmp(action, "apps-remove") == 0 ||
            strcmp(action, "port-set") == 0 ||
+           strcmp(action, "box-sub-update") == 0 ||
            strcmp(action, "box-config-set") == 0 || strcmp(action, "box-subs-set") == 0 ||
            strcmp(action, "box-apps-set") == 0 || strcmp(action, "box-rules-set") == 0 ||
            strcmp(action, "box-api") == 0;

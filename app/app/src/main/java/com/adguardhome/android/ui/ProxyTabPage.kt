@@ -52,8 +52,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import com.adguardhome.android.ClashApiClient
 import com.adguardhome.android.ModuleControlClient
 import com.adguardhome.android.ProxyConnectionItem
@@ -289,6 +287,8 @@ fun ProxyTabPage(active: Boolean) {
     var latencies by remember { mutableStateOf(mapOf("Huawei" to 0, "Cloudflare" to 0, "Google" to 0, "GitHub" to 0)) }
 
     // Node selection & delay tests
+    var selectedFeed by remember { mutableStateOf<String?>(null) }
+    var pendingMethod by remember { mutableStateOf<String?>(null) }
     var nodeSearch by rememberSaveable { mutableStateOf("") }
     var sortByDelay by rememberSaveable { mutableStateOf(false) }
     var groupTesting by remember { mutableStateOf<String?>(null) }
@@ -369,12 +369,13 @@ fun ProxyTabPage(active: Boolean) {
             val res = withContext(Dispatchers.IO) { runCatching { block() } }
             res.onSuccess {
                 if (toastOk.isNotBlank()) Toast.makeText(context, toastOk, Toast.LENGTH_SHORT).show()
-                if (reloadRuntime) loadStatusAndRuntime(includeLists = true)
+                if (reloadRuntime) loadStatusAndRuntime()
             }.onFailure {
                 if (it is CancellationException) throw it
                 error = boxFriendlyError(it)
                 Toast.makeText(context, error, Toast.LENGTH_LONG).show()
             }
+            pendingMethod = null
             busy = false
         }
     }
@@ -406,6 +407,7 @@ fun ProxyTabPage(active: Boolean) {
             withContext(Dispatchers.IO) {
                 runCatching { parseBoxSubs(requireBoxOk(control.execute("box-subs-get"))) }
                     .onSuccess { subs = it }
+                if (rulesSubTab == RulesSubTab.SUBS) return@withContext
                 if (!customRulesLoaded) {
                     runCatching { requireBoxOk(control.execute("box-rules-get")) }
                         .onSuccess { customRulesText = it; customRulesLoaded = true }
@@ -462,6 +464,8 @@ fun ProxyTabPage(active: Boolean) {
 
     fun updateBoxConfig(vararg pairs: Pair<String, String>, toast: String = "代理设置已保存") {
         val body = pairs.joinToString("\n") { "${it.first}=${it.second}" }
+        if (busy) return
+        pendingMethod = pairs.firstOrNull { it.first == "proxy_method" }?.second
         runBusyAction(toast) {
             requireBoxOk(control.execute("box-config-set", encodeBoxPayload(body)))
         }
@@ -471,13 +475,8 @@ fun ProxyTabPage(active: Boolean) {
         val tsv = next.joinToString("\n") { "${it.name}\t${it.url}\t${if (it.enabled) "1" else "0"}\t${it.prefix}" }
         runBusyAction(toast) {
             requireBoxOk(control.execute("box-subs-set", encodeBoxPayload(tsv)))
+            selectedFeed = null
             subs = next
-        }
-    }
-
-    if (active) {
-        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-            scope.launch { loadStatusAndRuntime(includeLists = true) }
         }
     }
 
@@ -811,7 +810,25 @@ fun ProxyTabPage(active: Boolean) {
                         }
 
                         val nodesMap = snap?.nodes.orEmpty()
+                        val feeds = subs.filter { it.enabled }
+                        val index = feeds.indexOfFirst { it.url == selectedFeed }
+                        val selectedProvider = snap.providers.firstOrNull { it.name == "sub-${index + 1}" }
+                        if (feeds.size > 1) item {
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(selectedProvider == null, { selectedFeed = null }, { Text("全部") })
+                                feeds.forEachIndexed { i, feed ->
+                                    val provider = snap.providers.firstOrNull { it.name == "sub-${i + 1}" }
+                                    FilterChip(i == index && provider != null, {
+                                        selectedFeed = feed.url
+                                        nodeSearch = ""
+                                    }, { Text("${i + 1} · ${feed.name} (${provider?.count ?: 0})") },
+                                        enabled = provider != null)
+                                }
+                            }
+                        }
                         val filteredMembers = activeGroup.all
+                            .filter { selectedProvider == null || it in selectedProvider.members }
                             .filter { nodeSearch.isBlank() || it.contains(nodeSearch.trim(), ignoreCase = true) }
                             .let { list ->
                                 if (!sortByDelay) list else list.sortedBy { name ->
@@ -993,14 +1010,12 @@ fun ProxyTabPage(active: Boolean) {
                                             },
                                             enabled = !busy,
                                         )
-                                        if (status.running && matchedProv != null) {
-                                            IconButton(
-                                                onClick = {
-                                                    runBusyAction("已刷新 ${sub.name}") { ClashApiClient.updateProvider(matchedProv.name) }
-                                                },
-                                                enabled = !busy,
-                                            ) { Icon(Icons.Rounded.Sync, "更新订阅") }
-                                        }
+                                        TextButton(onClick = {
+                                            runBusyAction("已更新 ${sub.name}") {
+                                                if (status.running && provId != null) ClashApiClient.updateProvider(provId)
+                                                else requireBoxOk(control.execute("box-sub-update", idx.toString()))
+                                            }
+                                        }, enabled = !busy) { Text("更新订阅") }
                                         IconButton(
                                             onClick = {
                                                 editingSubIndex = idx
@@ -1178,7 +1193,7 @@ fun ProxyTabPage(active: Boolean) {
                                     val methods = listOf("TPROXY", "REDIRECT", "MIXED", "TUN")
                                     methods.forEachIndexed { idx, m ->
                                         SegmentedButton(
-                                            selected = status.method == m,
+                                            selected = (pendingMethod ?: status.method) == m,
                                             onClick = {
                                                 if (status.method != m) updateBoxConfig("proxy_method" to m, toast = "已切换为 $m 模式")
                                             },

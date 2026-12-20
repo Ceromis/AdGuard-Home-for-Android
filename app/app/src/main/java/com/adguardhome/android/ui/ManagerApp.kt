@@ -343,7 +343,7 @@ fun AdGuardManager() {
                 }
             }) {
                 when (pages[index]) {
-                    MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage(resumed && pager.settledPage == index) }
+                    MainPage.HOME -> ManagerPageScaffold("AdGuard Home") { OverviewPage(resumed && pager.settledPage == index, pluginReady) }
                     MainPage.LOG -> ManagerPageScaffold("查询") { QueryLogPage(pager.settledPage == index) }
                     MainPage.FILTERS -> ManagerPageScaffold("过滤") { FiltersPage(pager.settledPage == index) }
                     MainPage.PROXY -> ManagerPageScaffold("代理") { ProxyTabPage(resumed && pager.settledPage == index) }
@@ -563,7 +563,7 @@ private fun ManagerBottomBar(pages: List<MainPage>, page: MainPage, onPage: (Mai
 }
 
 @Composable
-private fun OverviewPage(active: Boolean) {
+private fun OverviewPage(active: Boolean, pluginReady: Boolean) {
     val context = LocalContext.current
     val api = remember { ApiClient.getInstance() }
     val control = remember { ModuleControlClient() }
@@ -630,7 +630,7 @@ private fun OverviewPage(active: Boolean) {
             onSuccess = {
                 dashboard = it
                 pauseUntil = it.pauseUntil
-                message = if (it.running) "服务运行中" else "服务已停止"
+                message = if (it.running) "管理端口 · " + api.getPort() else "服务已停止"
                 true
             },
             onFailure = {
@@ -721,32 +721,60 @@ private fun OverviewPage(active: Boolean) {
         pauseUntil == Long.MAX_VALUE || pauseUntil == 0L -> "保护已暂停，直到手动恢复"
         else -> "保护已暂停，剩余 ${formatPauseRemaining((pauseUntil - now).coerceAtLeast(0L))}"
     }
+    var proxyRunning by remember(pluginReady) { mutableStateOf<Boolean?>(null) }
+    var proxyBusy by remember { mutableStateOf(false) }
+    suspend fun refreshProxy() {
+        proxyRunning = withContext(Dispatchers.IO) {
+            runCatching {
+                val lines = requireControlSuccess(control.execute("box-status")).output.lineSequence()
+                when (lines.firstOrNull { it.startsWith("running=") }) {
+                    "running=1" -> true
+                    "running=0" -> false
+                    else -> null
+                }
+            }.getOrNull()
+        }
+    }
+    LaunchedEffect(active, pluginReady, proxyBusy) {
+        if (active && pluginReady && !proxyBusy) {
+            while (true) {
+                refreshProxy()
+                delay(15000)
+            }
+        }
+    }
+    val controls: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val miui = theme.style == UiStyle.MIUIX
+            ServiceActions(if (pluginReady) "广告拦截" else "", dashboard.running.takeIf { dashboard.link == LinkState.READY },
+                miui, busy, proxyBusy) { moduleAction(it) }
+            if (pluginReady) ServiceActions("代理", proxyRunning, miui, proxyBusy, busy) { action ->
+                if (!busy && !proxyBusy) scope.launch {
+                    proxyBusy = true
+                    try {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching { requireControlSuccess(control.execute("box-$action")) }
+                        }
+                        result.onFailure { Toast.makeText(context, friendlyError(it), Toast.LENGTH_LONG).show() }
+                        refreshProxy()
+                    } finally { proxyBusy = false }
+                }
+            }
+        }
+    }
     if (theme.style == UiStyle.MIUIX) {
         MiuixOverviewContent(
             dashboard = dashboard,
             message = message,
             protectionStatus = protectionStatus,
-            apiPort = api.getPort(),
-            busy = busy,
-            onStart = { moduleAction("start") },
-            onRestart = { moduleAction("restart") },
-            onStop = { moduleAction("stop") },
+            controls = controls,
             setProtection = { enabled, duration -> setProtection(enabled, duration) },
             openCustomPause = { customPauseError = null; customPauseDialog = true },
         )
     } else {
         PageList {
         item {
-            ManagerCard(
-                dashboard.title,
-                message,
-            ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    EndpointMetric("127.0.0.1:5353", "本地 DNS")
-                    EndpointMetric(api.getPort().toString(), "管理端口")
-                    EndpointMetric("ARM64", "内置服务")
-                }
-            }
+            ManagerCard(dashboard.title, message)
         }
         // AGH 的 /control/stats 在 statistics.interval=1d 下返回的是「最近 24 小时」
         // 的滚动小时桶（桶 23 = 当前小时），不是本地自然日。标题按实际语义写，
@@ -760,26 +788,7 @@ private fun OverviewPage(active: Boolean) {
             }
         }
         item { SectionLabel("服务控制") }
-        item {
-            Row(Modifier.fillMaxWidth().height(64.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button({ moduleAction("start") }, Modifier.weight(1f).fillMaxHeight(), enabled = !busy) { Icon(Icons.Rounded.PlayArrow, null); Spacer(Modifier.width(5.dp)); Text("启动") }
-                FilledTonalButton(
-                    { moduleAction("restart") },
-                    Modifier.weight(1f).fillMaxHeight(),
-                    enabled = !busy,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                    ),
-                ) { Icon(Icons.Rounded.RestartAlt, null); Spacer(Modifier.width(5.dp)); Text("重启") }
-                Button(
-                    { moduleAction("stop") },
-                    Modifier.weight(1f).fillMaxHeight(),
-                    enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer),
-                ) { Icon(Icons.Rounded.Stop, null); Spacer(Modifier.width(5.dp)); Text("停止") }
-            }
-        }
+        item { Card(Modifier.fillMaxWidth()) { controls() } }
         item { SectionLabel("保护控制") }
         item { ManagerCard("广告拦截", protectionStatus) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -852,15 +861,54 @@ private fun OverviewPage(active: Boolean) {
 }
 
 @Composable
+private fun ServiceActions(label: String, running: Boolean?, miui: Boolean, working: Boolean,
+                           blocked: Boolean, action: (String) -> Unit) {
+    if (label.isNotEmpty()) {
+        val title = label + when {
+            working -> " · 处理中…"
+            running == true -> " · 运行中"
+            running == false -> " · 已停止"
+            else -> " · 状态未知"
+        }
+        if (miui) MiuixText(title, style = MiuixTheme.textStyles.body2) else Text(title)
+    }
+    androidx.compose.animation.Crossfade(targetState = running, animationSpec = tween(220), label = "service") { state ->
+        if (state == null) {
+            if (label.isEmpty()) Text("等待连接模块")
+        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            val actions = if (state) listOf("restart" to "重启", "stop" to "停止") else listOf("start" to "启动")
+            actions.forEach { (key, title) ->
+                val icon = when (key) {
+                    "start" -> Icons.Rounded.PlayArrow
+                    "stop" -> Icons.Rounded.Stop
+                    else -> Icons.Rounded.RestartAlt
+                }
+                val modifier = Modifier.weight(1f).height(46.dp)
+                val enabled = !working && !blocked && state == running
+                if (miui) {
+                    MiuixButton({ action(key) }, modifier, enabled = enabled,
+                        colors = if (key == "stop") MiuixButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.errorContainer,
+                            contentColor = MiuixTheme.colorScheme.onErrorContainer) else MiuixButtonDefaults.buttonColors()) {
+                        MiuixIcon(icon, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(5.dp))
+                        MiuixText(title)
+                    }
+                } else OutlinedButton({ action(key) }, modifier, enabled = enabled) {
+                    Icon(icon, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(title)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MiuixOverviewContent(
     dashboard: Dashboard,
     message: String,
     protectionStatus: String,
-    apiPort: Int,
-    busy: Boolean,
-    onStart: () -> Unit,
-    onRestart: () -> Unit,
-    onStop: () -> Unit,
+    controls: @Composable () -> Unit,
     setProtection: (Boolean, Long) -> Unit,
     openCustomPause: () -> Unit,
 ) {
@@ -887,11 +935,6 @@ private fun MiuixOverviewContent(
                             MiuixText(message, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, style = MiuixTheme.textStyles.body2)
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        MiuixOverviewMetric("本地 DNS", "127.0.0.1:5353")
-                        MiuixOverviewMetric("管理端口", apiPort.toString())
-                        MiuixOverviewMetric("内置服务", "ARM64")
-                    }
                 }
             }
         }
@@ -906,21 +949,7 @@ private fun MiuixOverviewContent(
             }
         }
         item { SmallTitle("服务控制") }
-        item {
-            MiuixCard(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MiuixButton(onStart, Modifier.weight(1f).height(46.dp), enabled = !busy) {
-                        MiuixIcon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(5.dp)); MiuixText("启动")
-                    }
-                    MiuixButton(onRestart, Modifier.weight(1f).height(46.dp), enabled = !busy) {
-                        MiuixIcon(Icons.Rounded.RestartAlt, null, Modifier.size(18.dp)); Spacer(Modifier.width(5.dp)); MiuixText("重启")
-                    }
-                    MiuixButton(onStop, Modifier.weight(1f).height(46.dp), enabled = !busy, colors = MiuixButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.errorContainer, contentColor = MiuixTheme.colorScheme.onErrorContainer)) {
-                        MiuixIcon(Icons.Rounded.Stop, null, Modifier.size(18.dp)); Spacer(Modifier.width(5.dp)); MiuixText("停止")
-                    }
-                }
-            }
-        }
+        item { MiuixCard(Modifier.fillMaxWidth()) { controls() } }
         item { SmallTitle("保护控制") }
         item {
             MiuixCard(Modifier.fillMaxWidth()) {

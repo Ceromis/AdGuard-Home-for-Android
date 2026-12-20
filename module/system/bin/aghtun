@@ -26,6 +26,16 @@ case "$(sha256sum "$ctl" | cut -d' ' -f1)" in
       chmod 700 "$ctl.new" && mv -f "$ctl.new" "$ctl" || exit 1 ;;
   *) grep -q '^\. "$MODDIR/system/bin/aghguard" || exit 1$' "$ctl" || exit 0 ;;
 esac
+# Also upgrade previously adapted installations. Avoid a second recursive
+# directory setup when the manager only reads a running plugin's status.
+if ! grep -q '^  agh_migrate_feeds$' "$ctl"; then
+  sed '
+    /^start_mihomo() {/a\
+  agh_migrate_feeds
+    /^cmd_status() {/,/^}/s@^  ensure_proxy_dir @  [ -s "$BOX_CONFIG" ] \&\& [ -s "$CONFIG_YAML" ] || ensure_proxy_dir @
+  ' "$ctl" > "$ctl.new" && sh -n "$ctl.new" &&
+    chmod 700 "$ctl.new" && mv -f "$ctl.new" "$ctl" || exit 1
+fi
 simplify_profile() {
   local config=$1 work=$2 tmp=$1.manual.$$
   [ -f "$config" ] && [ ! -L "$config" ] || return 0

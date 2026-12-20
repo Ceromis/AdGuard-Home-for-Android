@@ -25,6 +25,7 @@ data class ProxyGroupInfo(
 )
 
 data class ProxyProviderInfo(
+    val members: Set<String>,
     val name: String,
     val count: Int,
     val updatedAt: String,
@@ -178,6 +179,11 @@ object ClashApiClient {
                 providers.add(
                     ProxyProviderInfo(
                         name = pName,
+                        members = buildSet {
+                            if (pProxies != null) for (i in 0 until pProxies.length()) {
+                                pProxies.optJSONObject(i)?.optString("name")?.let { add(it) }
+                            }
+                        },
                         count = pProxies?.length() ?: 0,
                         updatedAt = pObj.optString("updatedAt", ""),
                         upload = info?.optLong("Upload", 0L) ?: 0L,
