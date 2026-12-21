@@ -56,6 +56,15 @@ portable_sleep() {
 # 统一运行时状态 (adgyaml)
 # 读写实现集中在 system/bin/aghstate,旧版散落的小文件在首次运行时自动并入。
 # ------------------------------------------------------------------------------
+# Do not race a package replacement, including a framework soft restart.
+handoff_active() {
+  local owner
+  [ -f "$DATA_DIR/work/bridge.installing" ] || return 1
+  owner=$(cat "$DATA_DIR/work/bridge.installing" 2>/dev/null)
+  case "$owner" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+  kill -0 "$owner" 2>/dev/null
+}
+handoff_active && exit 0
 # Hold one supervisor per boot. Do not inherit this fd in long-lived children.
 module_present() {
   [ -x "$CTL" ] && [ -x "$BRIDGE" ] && [ -x "$AGH_BIN" ] &&
@@ -86,6 +95,7 @@ else
     if [ -r "/proc/$owner/cmdline" ] && tr '\000' '\n' < "/proc/$owner/cmdline" | grep -Fxq "$0"; then exit 0; fi ;;
   esac
 fi
+handoff_active && exit 0
 echo "$$" > "$DATA_DIR/work/supervisor.pid" || exit 1
 . "$AGH_STATE_LIB" 2>/dev/null || exit 1
 state_init >/dev/null 2>&1 || :
@@ -246,7 +256,7 @@ bridge_is_stale() {
   [ "$comm" = aghbridge ] || return 1
   exe=$(readlink "/proc/$1/exe" 2>/dev/null) || exe=
   case "$exe" in
-    */aghbridge|*/aghbridge\ \(deleted\)) return 0 ;;
+    "$BRIDGE"|"$BRIDGE (deleted)"|/data/adb/modules/adguardhome/system/bin/aghbridge|"/data/adb/modules/adguardhome/system/bin/aghbridge (deleted)"|"$DATA_DIR/work/live/system/bin/aghbridge"|"$DATA_DIR/work/live/system/bin/aghbridge (deleted)") return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -296,6 +306,7 @@ stop_bridge() {
 }
 start_bridge() {
   local pid child
+  handoff_active && return 0
   if [ "$bridge_backoff" -gt 0 ]; then
     bridge_backoff=$((bridge_backoff-1))
     return 0
@@ -330,6 +341,7 @@ start_bridge() {
     bridge_log "listener missing or stale pid=$pid"
   fi
   module_present || return 1
+  handoff_active && return 0
   AGH_CTL="${CTL:-${AGH_CTL:-}}" AGH_MODDIR="${MODDIR:-${AGH_MODDIR:-}}" "$BRIDGE" 8>&- >> "$DATA_DIR/logs/bridge.log" 2>&1 &
   child=$!
   state_set bridge_pid "$child" || bridge_log "cannot persist pid=$child"
@@ -424,7 +436,7 @@ if [ -n "$disabled_id" ] && [ "$disabled_id" != "$boot_id" ]; then
 fi
 
 # 如用户启用了内置代理开机自启，等待 AdGuard Home 初步就绪后再拉起代理实现 DNS 协同。
-if [ -x "$BOX_CTL" ]; then
+if [ "$MODDIR" != "$DATA_DIR/work/live" ] && [ -x "$BOX_CTL" ]; then
   ( portable_sleep 6; "$BOX_CTL" boot-start >> "$DATA_DIR/logs/service.log" 2>&1 ) 8>&- &
 fi
 

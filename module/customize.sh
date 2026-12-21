@@ -99,6 +99,154 @@ AGH_STATE_LIB="$MODPATH/system/bin/aghstate"
 state_init || abort "Unable to initialize runtime state."
 save_private_dns_state || ui_print "- Private DNS unavailable. Will retry before changing settings."
 
+sleep_short() {
+  if [ -x /system/bin/toybox ]; then
+    /system/bin/toybox sleep 0.2 2>/dev/null && return 0
+  fi
+  sleep 0.2 2>/dev/null || sleep 1
+}
+
+# Bridge handoff. Stage before touching the running installation. Only the
+# matching service supervisor and control bridge are retired; leave DNS alone.
+handoff_log() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$DATA_DIR/logs/install.log"
+}
+
+owned_supervisor() {
+  local pid=$1 cmd comm
+  case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+  [ "$pid" != "$$" ] && [ -r "/proc/$pid/cmdline" ] || return 1
+  read -r comm 2>/dev/null < "/proc/$pid/comm" || return 1
+  case "$comm" in sh|ash|mksh|busybox|service.sh) ;; *) return 1 ;; esac
+  # Toybox tr may retry forever on ESRCH if the shell exits mid-read.
+  cmd=$(cat "/proc/$pid/cmdline" 2>/dev/null | tr '\000' '\n') || return 1
+  case "$cmd" in
+    *"$formal_dir/service.sh"*|*"$live_dir/service.sh"*|*"/data/adb/modules_update/adguardhome/service.sh"*)
+      printf '%s\n' "$cmd" | grep -Fxq -e "$formal_dir/service.sh" -e "$live_dir/service.sh" -e /data/adb/modules_update/adguardhome/service.sh ;;
+    *) return 1 ;;
+  esac
+}
+
+owned_bridge() {
+  local pid=$1 exe
+  case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+  exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+  exe=${exe%" (deleted)"}
+  case "$exe" in
+    "$formal_dir/system/bin/aghbridge"|"$live_dir/system/bin/aghbridge"|/data/adb/modules_update/adguardhome/system/bin/aghbridge) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+retire_process() {
+  local kind=$1 pid=$2 signal=$3 i=0
+  "owned_$kind" "$pid" || return 0
+  handoff_log "retiring $kind pid=$pid"
+  kill "-$signal" "$pid" 2>/dev/null || :
+  while "owned_$kind" "$pid"; do
+    i=$((i+1))
+    if [ "$i" = 10 ]; then
+      # Do not use TERM on a supervisor. Its cleanup also stops the DNS service.
+      "owned_$kind" "$pid" && kill -9 "$pid" 2>/dev/null || :
+    fi
+    [ "$i" -lt 25 ] || return 1
+    sleep_short
+  done
+}
+
+retire_old_runtime() {
+  local p comm i=0
+  # PID files can be stale; recheck command or executable before every signal.
+  retire_process supervisor "$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)" USR1 || return 1
+  for p in /proc/[0-9]*; do
+    read -r comm 2>/dev/null < "$p/comm" || continue
+    case "$comm" in
+      sh|ash|mksh|busybox|service.sh) retire_process supervisor "${p##*/}" USR1 || return 1 ;;
+    esac
+  done
+  retire_process bridge "$(state_get bridge_pid 2>/dev/null)" TERM || return 1
+  for p in /proc/[0-9]*; do
+    read -r comm 2>/dev/null < "$p/comm" || continue
+    [ "$comm" = aghbridge ] || continue
+    retire_process bridge "${p##*/}" TERM || return 1
+  done
+  # A non-responsive bridge can still own its listening socket.
+  while ! "$launcher" --port-free; do
+    i=$((i+1))
+    [ "$i" -lt 25 ] || { handoff_log "port 3001 still busy, not installing APK"; return 1; }
+    sleep_short
+  done
+  state_set bridge_pid 0 || return 1
+  handoff_log "old bridge stopped; 127.0.0.1:3001 released"
+}
+
+prepare_live_runtime() {
+  mkdir -p "$live_new/system/bin" "$live_new/system/etc" "$live_new/seed" || return 1
+  cp -f "$MODPATH/module.prop" "$MODPATH/AdGuardHome.yaml" "$MODPATH/service.sh" "$live_new/" || return 1
+  if [ -d "$MODPATH/seed" ]; then
+    cp -a "$MODPATH/seed/." "$live_new/seed/" || return 1
+  fi
+  cp -a "$MODPATH/system/bin/." "$live_new/system/bin/" || return 1
+  if [ -d "$MODPATH/system/etc" ]; then
+    cp -a "$MODPATH/system/etc/." "$live_new/system/etc/" || return 1
+  fi
+  rm -f "$live_new/system/etc/agh-dns-helper.apk"
+  chmod 755 "$live_new/service.sh" "$live_new"/system/bin/* 2>/dev/null || return 1
+  chmod 644 "$live_new/module.prop" "$live_new/AdGuardHome.yaml" "$live_new"/system/etc/* 2>/dev/null || :
+
+  sh -n "$live_new/service.sh" && sh -n "$live_new/system/bin/aghctl"
+}
+
+launch_live_runtime() {
+  local root=$1 i=0 pid sp
+  [ -f "$root/service.sh" ] || return 1
+  "$launcher" --launch-supervisor "$root/service.sh" || return 1
+  while [ "$i" -lt 60 ]; do
+    sleep_short
+    i=$((i+1))
+    sp=$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)
+    if [ "$i" -eq 25 ] && ! owned_supervisor "$sp"; then
+      handoff_log "supervisor not running; retrying launch once"
+      "$launcher" --launch-supervisor "$root/service.sh" || return 1
+    fi
+    pid=$("$launcher" --probe 2>/dev/null) || continue
+    if [ "/proc/$pid/exe" -ef "$root/system/bin/aghbridge" ] &&
+       owned_supervisor "$sp" && [ "$(state_get bridge_pid 2>/dev/null)" = "$pid" ]; then
+      handoff_log "verified supervisor=$sp bridge=$pid root=$root"
+      return 0
+    fi
+  done
+  handoff_log "handoff timed out root=$root"
+  return 1
+}
+
+restore_previous() {
+  rm -f "$handoff"
+  [ -f "$previous/service.sh" ] && [ -x "$previous/system/bin/aghbridge" ] || return 0
+  launch_live_runtime "$previous" || handoff_log "previous supervisor did not confirm"
+}
+
+formal_dir=/data/adb/modules/adguardhome
+live_dir=$DATA_DIR/work/live
+handoff=$DATA_DIR/work/bridge.installing
+launcher=$MODPATH/system/bin/aghbridge
+previous=$formal_dir
+[ ! -f "$live_dir/service.sh" ] || previous=$live_dir
+hot=0
+if [ -s "$MODPATH/system/etc/agh-dns-helper.apk" ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = 1 ]; then
+  mkdir -p "$DATA_DIR/work" || abort "Cannot prepare bridge handoff"
+  live_new=$(mktemp -d "$DATA_DIR/work/live.stage.XXXXXX") || abort "Cannot stage new supervisor"
+  prepare_live_runtime || { rm -rf "$live_new"; abort "Cannot prepare live module"; }
+  echo "$$" > "$handoff" || abort "Cannot mark bridge handoff"
+  ui_print "- Stopping old supervisor and control bridge before APK installation"
+  if ! retire_old_runtime; then
+    rm -rf "$live_new"
+    restore_previous
+    abort "Cannot release port 3001 safely. APK installation cancelled."
+  fi
+  hot=1
+fi
+
 # ==============================================================================
 # 安装配套 Android App
 # ==============================================================================
@@ -136,194 +284,30 @@ else
   esac
 fi
 
-# ==============================================================================
-# 热切换控制桥与监督器（免硬重启生效）
-# ==============================================================================
-# KernelSU/SukiSU 会在 customize.sh 返回后卸载 /data/adb/modules_update 镜像，
-# 因此绝不能让常驻进程直接引用 $MODPATH。这里在 /data/adb/agh/work/live 生成
-# 独立运行副本，先终结旧版监督器与旧版 aghbridge（不中断运行中的 AdGuardHome/代理），
-# 再以独立会话拉起新版监督器与匹配新令牌的 aghbridge；下次重启时由 post-fs-data.sh
-# 自动清理临时副本并切回正式模块目录。
-# ==============================================================================
-sleep_short() {
-  if [ -x /system/bin/toybox ]; then
-    /system/bin/toybox sleep 0.2 2>/dev/null && return 0
-  fi
-  sleep 0.2 2>/dev/null || sleep 1
-}
 
-terminate_old_supervisors() {
-  local sp p cmd c ppid cname i children
-  local pids=""
-  sp=$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)
-  case "$sp" in ''|0*|1|*[!0-9]*) sp= ;; esac
-  [ -n "$sp" ] && pids=" $sp "
-  for p in /proc/[0-9]*; do
-    p=${p#/proc/}
-    [ "$p" = "$$" ] && continue
-    [ -r "/proc/$p/cmdline" ] || continue
-    cmd=$(tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
-    case "$cmd" in
-      *"/adguardhome/service.sh"*|*"/agh/work/live/service.sh"*)
-        case "$pids" in
-          *" $p "*) ;;
-          *) pids="$pids$p " ;;
-        esac
-        ;;
-    esac
-  done
-  for sp in $pids; do
-    kill -0 "$sp" 2>/dev/null || continue
-    # 必须在终结旧监督器前先快照其子进程（否则父进程退出后子进程会被 init 收养、PPid 变成 1）。
-    children=""
-    for c in /proc/[0-9]*; do
-      c=${c#/proc/}
-      [ -r "/proc/$c/status" ] || continue
-      ppid=$(awk '/^PPid:/ { print $2; exit }' "/proc/$c/status" 2>/dev/null)
-      [ "$ppid" = "$sp" ] || continue
-      cname=$(awk '/^Name:/ { print $2; exit }' "/proc/$c/status" 2>/dev/null)
-      case "$cname" in
-        sh|ash|mksh|sleep|toybox|busybox) children="$children $c" ;;
-      esac
-    done
-    # 新版监督器收到 USR1 会优雅退让且不停止 DNS/代理服务；旧版默认收到 USR1 会直接退出。
-    kill -USR1 "$sp" 2>/dev/null || :
-    i=0
-    while [ "$i" -lt 5 ]; do
-      kill -0 "$sp" 2>/dev/null || break
-      sleep_short
-      i=$((i + 1))
-    done
-    # 清理旧监督器的 shell/sleep 子进程，避免它们继续持有 supervisor.lock 或轮询旧脚本。
-    for c in $children; do
-      kill -0 "$c" 2>/dev/null || continue
-      cname=$(awk '/^Name:/ { print $2; exit }' "/proc/$c/status" 2>/dev/null)
-      case "$cname" in
-        sh|ash|mksh|sleep|toybox|busybox) kill -9 "$c" 2>/dev/null || : ;;
-      esac
-    done
-    # 对仍存活的旧监督器使用 SIGKILL，避免触发旧脚本 HUP/INT/TERM 清理钩子误停 AdGuardHome/代理。
-    if kill -0 "$sp" 2>/dev/null; then
-      kill -9 "$sp" 2>/dev/null || :
+if [ "$hot" = 1 ]; then
+  if [ "$APP_INSTALLED" != 1 ]; then
+    ui_print "! Restoring previous supervisor because APK installation failed"
+    rm -rf "$live_new"
+    restore_previous
+  else
+    old="$live_new.old"
+    if [ -d "$live_dir" ]; then
+      mv "$live_dir" "$old" || { restore_previous; abort "Cannot switch live directory"; }
     fi
-  done
-}
-
-terminate_old_bridges() {
-  local probe_bin=$1 p comm exe i pids="" probed state_pid
-  state_pid=$(state_get bridge_pid 2>/dev/null)
-  case "$state_pid" in ''|0*|1|*[!0-9]*) state_pid= ;; esac
-  [ -n "$state_pid" ] && pids=" $state_pid "
-  probed=$("$probe_bin" --probe 2>/dev/null) || probed=
-  case "$probed" in ''|0*|1|*[!0-9]*) probed= ;; esac
-  case "$pids" in
-    *" $probed "*) ;;
-    *) [ -n "$probed" ] && pids="$pids$probed " ;;
-  esac
-  for p in /proc/[0-9]*; do
-    p=${p#/proc/}
-    [ -r "/proc/$p/comm" ] || continue
-    read -r comm < "/proc/$p/comm" 2>/dev/null || continue
-    [ "$comm" = aghbridge ] || continue
-    exe=$(readlink "/proc/$p/exe" 2>/dev/null) || exe=
-    case "$exe" in
-      */aghbridge|*/aghbridge\ \(deleted\))
-        case "$pids" in
-          *" $p "*) ;;
-          *) pids="$pids$p " ;;
-        esac
-        ;;
-    esac
-  done
-  for p in $pids; do
-    [ -r "/proc/$p/comm" ] || continue
-    read -r comm < "/proc/$p/comm" 2>/dev/null || continue
-    [ "$comm" = aghbridge ] || continue
-    exe=$(readlink "/proc/$p/exe" 2>/dev/null) || exe=
-    case "$exe" in
-      */aghbridge|*/aghbridge\ \(deleted\)) ;;
-      *) continue ;;
-    esac
-    echo "$(date '+%Y-%m-%d %H:%M:%S') stopping old aghbridge pid=$p exe=$exe" >> "$DATA_DIR/logs/install.log"
-    kill "$p" 2>/dev/null || :
-    i=0
-    while [ "$i" -lt 15 ]; do
-      kill -0 "$p" 2>/dev/null || break
-      sleep_short
-      i=$((i + 1))
-    done
-    if kill -0 "$p" 2>/dev/null; then
-      kill -9 "$p" 2>/dev/null || :
+    if ! mv "$live_new" "$live_dir"; then
+      [ ! -d "$old" ] || mv "$old" "$live_dir"
+      restore_previous
+      abort "Cannot activate new bridge"
     fi
-  done
-  i=0
-  while [ "$i" -lt 10 ]; do
-    "$probe_bin" --probe >/dev/null 2>&1 || break
-    sleep_short
-    i=$((i + 1))
-  done
-  state_set bridge_pid 0 >/dev/null 2>&1 || :
-}
-
-hot_reload_runtime() {
-  local live_dir=$DATA_DIR/work/live live_new=$DATA_DIR/work/live.new new_pid i
-  rm -rf "$live_new" || return 1
-  mkdir -p "$live_new/system/bin" "$live_new/system/etc" "$live_new/seed" || return 1
-  cp -f "$MODPATH/module.prop" "$MODPATH/AdGuardHome.yaml" "$MODPATH/service.sh" "$live_new/" || return 1
-  if [ -d "$MODPATH/seed" ]; then
-    cp -a "$MODPATH/seed/." "$live_new/seed/" || return 1
-  fi
-  cp -a "$MODPATH/system/bin/." "$live_new/system/bin/" || return 1
-  if [ -d "$MODPATH/system/etc" ]; then
-    cp -a "$MODPATH/system/etc/." "$live_new/system/etc/" || return 1
-  fi
-  rm -f "$live_new/system/etc/agh-dns-helper.apk"
-  chmod 755 "$live_new/service.sh" "$live_new"/system/bin/* 2>/dev/null || return 1
-  chmod 644 "$live_new/module.prop" "$live_new/AdGuardHome.yaml" "$live_new"/system/etc/* 2>/dev/null || :
-
-  terminate_old_supervisors
-  terminate_old_bridges "$live_new/system/bin/aghbridge"
-
-  rm -rf "$live_dir" && mv "$live_new" "$live_dir" || return 1
-
-  (
-    cd / || exit 1
-    exec </dev/null >/dev/null 2>&1
-    for fd in /proc/self/fd/*; do
-      fd=${fd##*/}
-      case "$fd" in
-        ''|*[!0-9]*|0|1|2) ;;
-        *) eval "exec ${fd}>&-" 2>/dev/null || : ;;
-      esac
-    done
-    if [ -x /system/bin/toybox ]; then
-      exec /system/bin/toybox setsid /system/bin/sh "$live_dir/service.sh"
-    elif command -v setsid >/dev/null 2>&1; then
-      exec setsid /system/bin/sh "$live_dir/service.sh"
+    rm -f "$handoff"
+    ui_print "- Starting and verifying the new control bridge"
+    if launch_live_runtime "$live_dir"; then
+      ui_print "- New control bridge is ready on 127.0.0.1:3001"
     else
-      nohup /system/bin/sh "$live_dir/service.sh" >/dev/null 2>&1 &
+      ui_print "! Bridge not confirmed. Check logs/install.log and logs/bridge.log"
     fi
-  ) &
-
-  i=0
-  while [ "$i" -lt 20 ]; do
-    new_pid=$("$live_dir/system/bin/aghbridge" --probe 2>/dev/null) || new_pid=
-    if [ -n "$new_pid" ] && [ "/proc/$new_pid/exe" -ef "$live_dir/system/bin/aghbridge" ]; then
-      echo "$(date '+%Y-%m-%d %H:%M:%S') live bridge reloaded pid=$new_pid" >> "$DATA_DIR/logs/install.log"
-      ui_print "- Control bridge switched to new version (pid=$new_pid); ready immediately"
-      return 0
-    fi
-    sleep_short
-    i=$((i + 1))
-  done
-  echo "$(date '+%Y-%m-%d %H:%M:%S') live bridge reload timed out waiting for probe" >> "$DATA_DIR/logs/install.log"
-  return 1
-}
-
-if [ "$APP_INSTALLED" = 1 ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
-  ui_print "- Reloading control bridge and supervisor for immediate use"
-  if ! hot_reload_runtime; then
-    ui_print "! Live bridge reload did not confirm in time; reboot if manager cannot connect"
+    rm -rf "$old"
   fi
 fi
 

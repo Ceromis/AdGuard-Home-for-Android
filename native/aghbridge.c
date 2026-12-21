@@ -27,6 +27,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -909,7 +910,47 @@ static int probe(void) {
     return 0;
 }
 
+// A failed health probe is not evidence that the previous socket was released.
+static int port_free(void) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int reuse = 1;
+    struct sockaddr_in addr = {.sin_family=AF_INET, .sin_port=htons(BRIDGE_PORT),
+                               .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    if (fd < 0) return 1;
+    int failed = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) ||
+        bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 1);
+    close(fd);
+    return failed ? 1 : 0;
+}
+
+// The installer can run inside a transient modules_update mount. Do not
+// inherit any installer pipes, working directory or locks into service.sh.
+static int launch_supervisor(const char *script) {
+    if (script[0] != '/' || access(script, R_OK)) return 1;
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (child) return 0;
+    if (setsid() < 0 || chdir("/")) _exit(1);
+    int nullfd = open("/dev/null", O_RDWR);
+    if (nullfd < 0) _exit(1);
+    for (int i = 0; i < 3; i++) if (dup2(nullfd, i) < 0) _exit(1);
+    DIR *fds = opendir("/proc/self/fd");
+    if (!fds) _exit(1);
+    struct dirent *entry;
+    while ((entry = readdir(fds))) {
+        int fd = atoi(entry->d_name);
+        if (fd > 2 && fd != dirfd(fds)) close(fd);
+    }
+    closedir(fds);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGUSR1, SIG_DFL);
+    execl("/system/bin/sh", "sh", script, (char *)NULL);
+    _exit(127);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--port-free")) return port_free();
+    if (argc == 3 && !strcmp(argv[1], "--launch-supervisor")) return launch_supervisor(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--probe")) return probe();
     if (argc != 1) return 64;
     int server;

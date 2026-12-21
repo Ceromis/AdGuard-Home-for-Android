@@ -13,6 +13,7 @@ state_set() { echo "$2" > "$1"; }
 portable_date() { date "$@"; }
 portable_sleep() { sleep "$@"; }
 module_present() { return 0; }
+handoff_active() { return 1; }
 sed -n '/^bridge_ticks=0$/,/^# ====/p' service.sh > watchdog.sh
 . ./watchdog.sh
 start_bridge

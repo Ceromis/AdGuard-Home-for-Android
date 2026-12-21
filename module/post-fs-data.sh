@@ -20,6 +20,7 @@ DATA_DIR=/data/adb/agh                                        # 数据目录
 mkdir -p "$DATA_DIR/logs"
 
 # 清理上次未重启热更新留下的临时运行副本，开机后统一由正式模块目录接管
+rm -f "$DATA_DIR/work/bridge.installing"
 rm -rf "$DATA_DIR/work/live" "$DATA_DIR/work/live.new" 2>/dev/null || :
 
 # 设置所有二进制文件的可执行权限
