@@ -96,6 +96,28 @@ else
   esac
 fi
 handoff_active && exit 0
+# setsid separates the terminal, but Android can still reclaim all processes
+# in the installer's app cgroup. Move only this supervisor before it forks.
+detach_installer_group() {
+  local id controllers path target
+  while IFS=: read -r id controllers path; do
+    case "$path" in */uid_[0-9]*|*/pid_[0-9]*) ;; *) continue ;; esac
+    case "$id:$controllers" in
+      0:) target=/sys/fs/cgroup/cgroup.procs ;;
+      *:memory) target=/dev/memcg/apps/cgroup.procs
+        [ -e "$target" ] || target=/dev/memcg/cgroup.procs ;;
+      *:freezer) target=/dev/freezer/cgroup.procs ;;
+      *) continue ;;
+    esac
+    if ! printf '%s\n' "$$" > "$target"; then
+      echo "cannot move supervisor $$ from $path to $target" >&2
+    fi
+  done < "/proc/$$/cgroup"
+}
+# End installer group handling
+if [ "$MODDIR" = "$DATA_DIR/work/live" ]; then
+  detach_installer_group 2>> "$DATA_DIR/logs/install.log"
+fi
 echo "$$" > "$DATA_DIR/work/supervisor.pid" || exit 1
 . "$AGH_STATE_LIB" 2>/dev/null || exit 1
 state_init >/dev/null 2>&1 || :

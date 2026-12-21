@@ -178,7 +178,7 @@ Copy-Item (Join-Path $module 'module.prop') $propPatch -Force
 
 $modVersion = (Get-Content -LiteralPath (Join-Path $module 'module.prop') -Encoding UTF8 |
     Where-Object { $_ -match '^version=' } | Select-Object -First 1) -replace '^version=', ''
-if (-not $modVersion) { $modVersion = '1.2.10-beta8' }
+if (-not $modVersion) { $modVersion = '1.2.10-beta9' }
 $zipPath = Join-Path $dist ("AdGuardHome-Android-v$modVersion.zip")
 & python $pyScriptPath $module $zipPath $distApk $propPatch
 if ($LASTEXITCODE -ne 0) { throw 'Module ZIP build failed.' }

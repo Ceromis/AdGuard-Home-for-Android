@@ -198,7 +198,7 @@ prepare_live_runtime() {
 }
 
 launch_live_runtime() {
-  local root=$1 i=0 pid sp
+  local root=$1 i=0 pid sp member groups
   [ -f "$root/service.sh" ] || return 1
   "$launcher" --launch-supervisor "$root/service.sh" || return 1
   while [ "$i" -lt 60 ]; do
@@ -212,6 +212,17 @@ launch_live_runtime() {
     pid=$("$launcher" --probe 2>/dev/null) || continue
     if [ "/proc/$pid/exe" -ef "$root/system/bin/aghbridge" ] &&
        owned_supervisor "$sp" && [ "$(state_get bridge_pid 2>/dev/null)" = "$pid" ]; then
+      # Check actual membership after exec. A successful probe alone cannot
+      # guarantee that closing the installer will leave the service running.
+      for member in "$sp" "$pid"; do
+        groups=$(cat "/proc/$member/cgroup" 2>/dev/null) || return 1
+        handoff_log "runtime pid=$member groups=$(printf '%s' "$groups" | tr '\n' ' ')"
+        if printf '%s\n' "$groups" | grep -Eq '^[0-9]*:(memory|freezer)?:.*/(uid|pid)_[0-9]'; then
+          ui_print "! Runtime remains in installer group. Reboot to complete activation."
+          handoff_log "runtime still in app cgroup pid=$member"
+          return 1
+        fi
+      done
       handoff_log "verified supervisor=$sp bridge=$pid root=$root"
       return 0
     fi
