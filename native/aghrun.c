@@ -63,6 +63,8 @@ static int unix_http_request(const char *sock_path, const char *method, const ch
     struct sockaddr_un addr;
     struct timeval tv_snd = {.tv_sec = 3, .tv_usec = 0};
     struct timeval tv_rcv = {.tv_sec = 15, .tv_usec = 0};
+    const int totals = !strcmp(method, "TOTALS");
+    if (totals) { method = "GET"; tv_rcv.tv_sec = 2; }
     char req[4096];
     char resp[4096];
     size_t body_len = body ? strlen(body) : 0;
@@ -93,12 +95,36 @@ static int unix_http_request(const char *sock_path, const char *method, const ch
                      "%s %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                      method, path);
     }
+    if (totals) {
+        // HTTP/1.0 avoids chunk framing. Never store the connection list.
+        n = snprintf(req, sizeof(req), "GET /connections HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    }
     if (n <= 0 || (size_t) n >= sizeof(req) || send_all(fd, req, (size_t) n) != 0 ||
         (body_len > 0 && send_all(fd, body, body_len) != 0)) {
         close(fd);
         return 70;
     }
 
+    if (totals) {
+        size_t used = 0;
+        while (used < sizeof(resp)-1) {
+            r = recv(fd, resp+used, sizeof(resp)-1-used, 0);
+            if (r <= 0) break;
+            used += (size_t)r;
+            resp[used] = 0;
+            char *json = strstr(resp, "\r\n\r\n");
+            if (!json || !strstr(json, "\"connections\"")) continue;
+            close(fd);
+            if (sscanf(resp, "HTTP/%*d.%*d %d", &http_code) != 1 || http_code != 200) return 1;
+            long long down, up;
+            if (sscanf(json+4, "{\"downloadTotal\":%lld,\"uploadTotal\":%lld", &down, &up) != 2 ||
+                down < 0 || up < 0) return 1;
+            printf("%lld %lld\n", up, down);
+            return 0;
+        }
+        close(fd);
+        return 1;
+    }
     r = recv(fd, resp, sizeof(resp) - 1, 0);
     close(fd);
     if (r <= 0) return 70;
@@ -114,6 +140,8 @@ int main(int argc, char **argv) {
     gid_t groups[2];
     size_t ngroups = 1;
 
+    if (argc == 3 && !strcmp(argv[1], "--totals"))
+        return unix_http_request(argv[2], "TOTALS", "/connections", NULL);
     if (argc >= 5 && strcmp(argv[1], "--unix-req") == 0) {
         return unix_http_request(argv[2], argv[3], argv[4], argc >= 6 ? argv[5] : NULL);
     }

@@ -1943,6 +1943,7 @@ case "$1" in
   box-stop) box_control stop ;;
   box-restart) box_control restart ;;
   box-reload) box_control reload ;;
+  box-history) box_control history ;;
   box-status) box_control status ;;
   box-config-get) box_control config-get ;;
   box-config-set) box_control config-set "$2" ;;

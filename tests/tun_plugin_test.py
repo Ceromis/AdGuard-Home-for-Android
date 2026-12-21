@@ -54,6 +54,7 @@ with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
         body = body.replace('if ! verify_plugin_manifest "$@"; then', 'if ! mock_verify "$@" > "$stage/version" 2> "$stage/verify.err"; then')
         body = body.replace('status=$("$BOX_CTL" status)', 'status=running=0')
         (work/"install").write_bytes(body.encode())
+        (work/"guard").write_bytes(m.read("system/bin/aghguard"))
         (work/"state").write_bytes(m.read("system/bin/aghstate"))
         if os.name == "nt":
             # Windows Git shell has no POSIX executable bits.
@@ -90,7 +91,7 @@ mkdir -p data/logs data/proxy-compat data/plugins/other data/work
 touch data/proxy/subscriptions.tsv data/logs/proxy.log data/logs/mihomo.log
 touch data/proxy-compat/subscription.url data/logs/proxy-compat.log data/plugins/other/keep data/work/dns-apps.list
 plugin_action plugin-install && exit 15
-echo '{"version":"0.9.0"}' > data/plugins/tun/plugin.json
+echo '{"version":"1.0.0"}' > data/plugins/tun/plugin.json
 plugin_action plugin-install || exit 16
 [ -f data/proxy/subscriptions.tsv ] && [ -f data/proxy/config.yaml ] || exit 17
 touch data/proxy/run/desired data/fail
@@ -111,7 +112,7 @@ done
 echo 'hot install/remove simulation passed'
 """
         script = script.replace('mkdir -p data/proxy/run', """
-python -c 'from pathlib import Path; p=Path("data/plugins/tun/bin/aghbox"); Path("test-aghbox").write_bytes(p.read_bytes().replace(b"$MODDIR/system/bin/aghstate",b"./state").replace(b"[ -x ",b"[ -f "))'
+python -c 'from pathlib import Path; p=Path("data/plugins/tun/bin/aghbox"); Path("test-aghbox").write_bytes(p.read_bytes().replace(b"$MODDIR/system/bin/aghguard",b"./guard").replace(b"$MODDIR/system/bin/aghstate",b"./state").replace(b"[ -x ",b"[ -f "))'
 mkdir -p data/proxy/run""")
         subprocess.run([sh],cwd=work,input=script.encode(),check=True)
 

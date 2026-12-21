@@ -168,7 +168,7 @@ public final class ModuleControlClient {
                 || "port-set".equals(action) || "port-get".equals(action)
                 || "box-start".equals(action) || "box-stop".equals(action)
                 || "box-restart".equals(action) || "box-reload".equals(action)
-                || "plugin-version".equals(action) || "plugin-status".equals(action) || "plugin-install".equals(action) || "plugin-remove".equals(action) || "box-status".equals(action) || "box-config-get".equals(action)
+                || "plugin-version".equals(action) || "plugin-status".equals(action) || "plugin-install".equals(action) || "plugin-remove".equals(action) || "box-history".equals(action) || "box-status".equals(action) || "box-config-get".equals(action)
                 || "box-config-set".equals(action) || "box-subs-get".equals(action)
                 || "box-subs-set".equals(action) || "box-sub-update".equals(action) || "box-apps-get".equals(action)
                 || "box-apps-set".equals(action) || "box-rules-get".equals(action)

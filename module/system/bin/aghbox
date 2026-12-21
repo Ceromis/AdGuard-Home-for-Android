@@ -281,7 +281,7 @@ start_mihomo() {
       main && /^      - ALL·延迟最低$/ {print "      - 手动节点"; added=1}
       END {if (!added) exit 1}
     ' "$CONFIG_YAML" > "$tmp" && chmod 600 "$tmp" &&
-      "$MIHOMO_BIN" -t -d "$PROXY_DIR" -f "$tmp" > "$RUN_DIR/manual-check.log" 2>&1; then
+      agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" -f "$tmp" > "$RUN_DIR/manual-check.log" 2>&1; then
       mv -f "$tmp" "$CONFIG_YAML"
     else
       rm -f "$tmp"
@@ -290,7 +290,7 @@ start_mihomo() {
   fi
 
   # 启动前先校验配置，语法有误时直接返回，不破坏现有防火墙与 DNS
-  if ! "$MIHOMO_BIN" -t -d "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+  if ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
     local reason
     reason=$(tail -n 5 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ' | cut -c1-220)
     log "mihomo config check failed: $reason"
@@ -355,7 +355,7 @@ stop_mihomo() {
 
 table_available() {
   local tool=$1 table=$2
-  [ -n "$tool" ] && "$tool" -w 5 -t "$table" -L >/dev/null 2>&1
+  [ -n "$tool" ] && "$tool" -w 5 -t "$table" -nL >/dev/null 2>&1
 }
 
 check_tproxy_support() {
@@ -851,26 +851,79 @@ check_proxy_rules_ok() {
   esac
 }
 
+# Each row: epoch, upload delta, download delta, active seconds, process
+# identity, upload counter, download counter. No addresses or node names.
+sample_usage() (
+  umask 077
+  file=$PROXY_DIR/traffic.tsv
+  now=$(date +%s) || exit 0
+  last=0
+  if [ -s "$file" ]; then
+    read -r last a b c id prev_up prev_down <<EOF
+$(tail -n 1 "$file")
+EOF
+  fi
+  dt=$((now-last))
+  [ "$dt" -ge 60 ] || [ "$1" = force ] || [ "$dt" -lt 0 ] || exit 0
+  pid=$(mihomo_pid) || exit 0
+  session="$pid-$(awk '{print $22}' "/proc/$pid/stat")-$(cat /proc/sys/kernel/random/boot_id)"
+  totals=$("$AGHRUN_BIN" --totals "$UNIX_SOCK") || exit 0
+  set -- $totals
+  [ "$#" = 2 ] || exit 0
+  if [ "$session" != "$id" ] || [ "$dt" -lt 0 ]; then
+    dt=0; prev_up=0; prev_down=0
+  fi
+  if [ "$last" -gt 0 ] && [ "$((last/3600))" != "$((now/3600))" ]; then
+    awk -v t="$now" '$1>t-2592000 && $1<=t' "$file" > "$file.new" && mv -f "$file.new" "$file" || exit 0
+  fi
+  # Android mksh arithmetic wraps at 32 bits; never subtract byte counters in shell.
+  awk -v t="$now" -v d="$dt" -v id="$session" -v u="$1" -v v="$2" -v a="$prev_up" -v b="$prev_down" '
+    BEGIN { printf "%s %.0f %.0f %s %s %s %s\n",t,(u+0>=a+0?u-a:u),(v+0>=b+0?v-b:v),d,id,u,v }
+  ' >> "$file"
+)
+
+usage_history() {
+  local file=$PROXY_DIR/traffic.tsv
+  [ -s "$file" ] || { echo empty; return 0; }
+  awk -v now="$(date +%s)" '
+    NF==7 && $1<=now && $1>now-2592000 {
+      age=now-$1
+      for (n=1;n<=3;n++) {
+        step=n==1?3600:86400
+        count=n==1?24:(n==2?7:30)
+        k=int(age/step)
+        if (k>=count) continue
+        key=n ":" k
+        up[key]+=$2; down[key]+=$3
+        sec[key]+=($4<count*step-age?$4:count*step-age)
+      }
+    }
+    END { for (i in up) printf "%s %.0f %.0f %.0f\n",i,up[i],down[i],sec[i] }
+  ' "$file"
+}
+
 cmd_start() {
   ensure_proxy_dir || { echo "failed: 无法初始化代理目录"; return 1; }
   load_box_config
   start_mihomo || return 1
   if ! enable_proxy_rules; then
-    stop_mihomo
+    stop_mihomo || return 1
     echo "failed: 代理防火墙规则安装失败，已安全回滚"
     return 1
   fi
   apply_dns_mode
   : > "$DESIRED_FILE"
+  sample_usage force
   echo "running"
   return 0
 }
 
 cmd_stop() {
+  sample_usage force
   rm -f "$DESIRED_FILE"
   remove_dns_synergy
   destroy_proxy_rules
-  stop_mihomo
+  stop_mihomo || return 1
   am broadcast -a android.intent.action.CLEAR_DNS_CACHE >/dev/null 2>&1 || :
   echo "stopped"
   return 0
@@ -883,7 +936,7 @@ cmd_reload() {
     echo "stopped"
     return 0
   fi
-  if ! "$MIHOMO_BIN" -t -d "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+  if ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
     local reason
     reason=$(tail -n 5 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ' | cut -c1-220)
     echo "failed: 配置校验失败（$reason）"
@@ -891,7 +944,7 @@ cmd_reload() {
   fi
   if ! "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" PUT "/configs?force=true" "{\"path\":\"$CONFIG_YAML\"}" >> "$LOG_FILE" 2>&1; then
     log "Mihomo Unix API hot reload failed; restarting core"
-    stop_mihomo
+    stop_mihomo || return 1
     start_mihomo || return 1
   fi
   enable_proxy_rules || { echo "failed: 规则刷新失败"; return 1; }
@@ -977,7 +1030,7 @@ cmd_config_set() {
   load_box_config
   if is_mihomo_running; then
     if [ "$prev_mixed" != "$mixed_port" ] || [ "$prev_method" != "$proxy_method" ]; then
-      cmd_stop >/dev/null 2>&1
+      cmd_stop >/dev/null 2>&1 || return 1
       cmd_start || return 1
     else
       cmd_reload || return 1
@@ -1070,6 +1123,8 @@ cmd_logs() {
   [ -r "$MIHOMO_LOG" ] && tail -n 80 "$MIHOMO_LOG" 2>/dev/null || echo "（暂无日志）"
 }
 
+. "$MODDIR/system/bin/aghguard" || exit 1
+
 cmd_check() {
   ensure_proxy_dir >/dev/null 2>&1 || :
   load_box_config
@@ -1078,7 +1133,7 @@ cmd_check() {
   echo "控制通道: Unix Domain Socket（零 TCP 控制端口占用）"
   echo "离线 ASN: $([ -s "$PROXY_DIR/ASN.mmdb" ] && echo 就绪 || echo 缺失)"
   echo "规则集数: $(ls -1 "$PROXY_DIR"/rules/*.mrs "$PROXY_DIR"/rules/*.list 2>/dev/null | wc -l | tr -d ' ')"
-  if "$MIHOMO_BIN" -t -d "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+  if agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
     echo "配置校验: 通过"
   else
     echo "配置校验: 失败 - $(tail -n 3 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ')"
@@ -1117,8 +1172,10 @@ cmd_sync() {
     start_mihomo || return 1
     enable_proxy_rules || return 1
     apply_dns_mode
+    sample_usage force
     return 0
   fi
+  sample_usage tick
   sync_local_ips
   if ! check_proxy_rules_ok; then
     log "proxy iptables rules drifted; rebuilding"
@@ -1143,7 +1200,7 @@ cmd_boot_start() {
 }
 
 case "$1" in
-  detach|start|stop|restart|reload|config-set|subs-set|apps-set|rules-set|reset-config|on-agh-start|on-agh-stop|sync|boot-start)
+  check|detach|start|stop|restart|reload|config-set|subs-set|apps-set|rules-set|reset-config|on-agh-start|on-agh-stop|sync|boot-start)
     acquire_box_lock 20 "$1" || { echo busy; exit 75; }
     [ -x "$BOX_CTL" ] || exit 69
     ;;
@@ -1158,8 +1215,9 @@ case "$1" in
     mv "$BOX_DIR" "$DATA_DIR/plugins/.removed" || exit 1 ;;
   start) cmd_start ;;
   stop) cmd_stop ;;
-  restart) cmd_stop >/dev/null 2>&1; cmd_start ;;
+  restart) cmd_stop >/dev/null 2>&1 && cmd_start ;;
   reload) cmd_reload ;;
+  history) usage_history ;;
   status) cmd_status ;;
   config-get) cmd_config_get ;;
   config-set) cmd_config_set "$2" ;;

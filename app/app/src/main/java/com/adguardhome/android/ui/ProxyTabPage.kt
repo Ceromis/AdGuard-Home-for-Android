@@ -669,6 +669,9 @@ fun ProxyTabPage(active: Boolean) {
                 }
 
                 item {
+                    UsageChart(active, status.running, control)
+                }
+                item {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         QuickJumpCard(
                             title = "订阅",
@@ -2207,4 +2210,77 @@ private fun loadProxyInstalledApps(context: Context, profiles: String): List<Pro
             system = "$uid:$pkg" in systemKeys || (info != null && (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0),
         )
     }.sortedBy { it.label.lowercase() }
+}
+
+@Composable
+private fun UsageChart(active: Boolean, running: Boolean, control: ModuleControlClient) {
+    var window by rememberSaveable { mutableIntStateOf(0) }
+    var records by remember { mutableStateOf<List<String>?>(null) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(active, running) {
+        if (!active) return@LaunchedEffect
+        do {
+            val response = withContext(Dispatchers.IO) { runCatching { control.execute("box-history") }.getOrNull() }
+            if (response?.code == 0) {
+                records = response.output.lines()
+                problem = null
+            } else problem = if (response?.code == 64) "请在插件市场更新至 1.0.1" else "暂时无法读取流量记录"
+            if (!running) break
+            delay(60_000)
+        } while (true)
+    }
+    val count = listOf(24, 7, 30)[window]
+    val buckets = remember(records, window) {
+        val result = List(count) { LongArray(3) }
+        for (line in records.orEmpty()) {
+            val cells = line.trim().split(" ")
+            if (cells.size != 4 || cells[0].substringBefore(":").toIntOrNull() != window + 1) continue
+            val age = cells[0].substringAfter(":").toIntOrNull() ?: continue
+            if (age in 0 until count) for (i in 0..2) result[count - age - 1][i] = cells[i+1].toLongOrNull() ?: 0
+        }
+        result
+    }
+    val up = buckets.sumOf { it[0] }
+    val down = buckets.sumOf { it[1] }
+    val seconds = buckets.sumOf { it[2] }
+    val upload = Color(0xFF16A085)
+    val download = MaterialTheme.colorScheme.primary
+    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = .08f)
+    fun volume(bytes: Long) = if (bytes >= 10_000_000L) String.format(Locale.ROOT, "%.2f GB", bytes / 1e9) else formatBytes(bytes)
+    ProxyCard("代理流量") {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            listOf("近24小时", "近7天", "近30天").forEachIndexed { i, label ->
+                FilterChip(window == i, { window = i }, { Text(label) })
+            }
+        }
+        if (problem != null || records == null) {
+            Text(problem ?: "正在读取流量记录")
+        } else {
+            Text(volume(up + down), style = MaterialTheme.typography.headlineSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("↑ 上传 " + volume(up), color = upload, style = MaterialTheme.typography.bodySmall)
+                Text("↓ 下载 " + volume(down), color = download, style = MaterialTheme.typography.bodySmall)
+            }
+            val peak = buckets.maxOf { it[0] + it[1] }.coerceAtLeast(1)
+            Canvas(Modifier.fillMaxWidth().height(96.dp)) {
+                val step = size.width / count
+                val width = step * .68f
+                buckets.forEachIndexed { i, row ->
+                    val x = step * (i + .16f)
+                    val h = size.height * row[1] / peak
+                    val u = size.height * row[0] / peak
+                    drawRect(track, Offset(x, 0f), androidx.compose.ui.geometry.Size(width, size.height))
+                    drawRect(download, Offset(x, size.height - h), androidx.compose.ui.geometry.Size(width, h))
+                    drawRect(upload, Offset(x, (size.height - h - u).coerceAtLeast(0f)), androidx.compose.ui.geometry.Size(width, u))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(if (window == 0) "24 小时前" else "$count 天前", style = MaterialTheme.typography.labelSmall)
+                Text(if (window == 0) "每柱 1 小时" else "每柱 24 小时", style = MaterialTheme.typography.labelSmall)
+                Text("现在", style = MaterialTheme.typography.labelSmall)
+            }
+            Text("累计运行 %d 小时 %02d 分 · Mihomo 处理量（含直连）".format(seconds / 3600, seconds / 60 % 60),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }

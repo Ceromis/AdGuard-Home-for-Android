@@ -1,13 +1,13 @@
 {
   "id": "tun",
   "name": "Mihomo",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api": 1,
   "abi": "arm64-v8a",
   "core": "v1.19.35",
-  "file": "AGH-Mihomo-1.0.0-arm64.zip",
-  "sha256": "05b83001af7d088e7fb9388c639cef9226a6bcb4c65d145b886e9b27fe2d75af",
-  "size": 29201677,
-  "minModuleVersionCode": 1210009,
-  "signature": "r2E3uRO89aF+cIzaU/EjoFsOGOYSJFGkKEMsnVli5tDCY9AuyqTEdi7dGafczuief3ELISpzoudgQ9wS3Yz7W38NIxw64WSqX6uyKoqAd1Y2NPzbgzhlbB4/40VKVd3lvy4e957bL8BglbWIHs+sWE58cJrNmwHRWpokBqj00YxoRxCSIDmDmXbO1bM+fDjOM+VKtvRzYM1JKJT5FDKfVbwwtBvuGq+VrGqNFELbJJNEpKjAMrnG9RjZ5QcMB8l1qXLfuxp9Z6aNlGgP5TbyqyVSBL6d2+cUR37Q8zRRARTHygpT5YEdl7KXpIcojwTYFnchCZV04/wCujPkpSNauzckxIZqZORrslI3l9Vdf93Uvs3D355j5tzR+0bgVGORg/JNMrPJEoyb57+aBAB5gh88Q3m8g56WW6Db/6nvsGpcH1ZjQXdgaJjcr01tBWLDxR63I7gMnavBWOSQq5fM6knM/HLOD2wSM/iJSxaTLMOBF5ih8yVkSTuf+h1/7Y++"
+  "file": "AGH-Mihomo-1.0.1-arm64.zip",
+  "sha256": "bdd030fffe23d992bcf470869547f608517cb2ac81e5e6f3ea55d283312405a0",
+  "size": 29203471,
+  "minModuleVersionCode": 1210020,
+  "signature": "bTd4rycw56cdnzE8kYIdxxCzQz72VaxTsdCNWfRvdqem11xufgEs5lhuOnGnFCGEn/RF5QdBePUszH3Jf1+gu6GJJiB0ky1B4uGz2CpamjfFRvKsLsJO9ZUpfXStT+rX+I4uuHfDEzx5w3cQ89bX6ev+tpYr80+FX1DlUvm6eJPwm7a0U/+oCJZbE9+h90sypaCbnCHEWj9rRqM+F8D8sgsOVsK71snHpfn5wXyRdduu+1V9FBCahvg32KU3ZceZOxa+bM9vD/7cHSDV+2HMpHnyTFRnXWf9/wo6j3WdqeB6CqAyDLxeNEFsT/9gYiED1TsEoI8NJLOrTEMa4sbDc85NX1sJybRd+X7iTDjKWlUvYCA4qJ7TKN89PhGh/BHIBrEJ3gnxE47mZaJdJ6aE1w3h98MU84XgJGjH6GXd+lCg8FnaaFNG/T4WSLzDZPPzDr5ITnV3+4fMTqlx94NYZG+0+IUeJ/78OM1n/Oy4LklNjAbH9blZ/pGdPSX3BiAh"
 }

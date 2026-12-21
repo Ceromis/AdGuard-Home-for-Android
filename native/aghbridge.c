@@ -134,7 +134,7 @@ static int valid_action(const char *action) {
         "proxy-paths", "proxy-path-add", "proxy-path-delete",
         "proxy-subscription", "proxy-subscription-set", "proxy-subscription-apply",
         "proxy-subscription-delete", "supervisor-start", "diagnose", "logs-clean", "logs-export", "port-set", "port-get",
-        "module-version", "plugin-version", "plugin-status", "plugin-install", "plugin-remove", "box-start", "box-stop", "box-restart", "box-reload", "box-status",
+        "module-version", "plugin-version", "plugin-status", "plugin-install", "plugin-remove", "box-start", "box-stop", "box-restart", "box-reload", "box-status", "box-history",
         "box-config-get", "box-config-set", "box-subs-get", "box-subs-set", "box-sub-update",
         "box-apps-get", "box-apps-set", "box-rules-get", "box-rules-set",
         "box-logs", "box-check", "box-reset-config", "box-api"
