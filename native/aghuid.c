@@ -150,7 +150,44 @@ static int relay(const char *ip,const char *path,int count,char **ids) {
         }
     }
 }
+// Compare Android resolver failures with a direct local A lookup. Never
+// contact an external server here or infer success from an open UDP port.
+static int positive_a(unsigned char *b,int n,const unsigned char *q,int len) {
+    if(n<len || word(b)!=word(q) || (b[2]&0xfa)!=0x80 || (b[3]&15) ||
+       word(b+4)!=1 || memcmp(b+12,q+12,len-12))return 0;
+    int pos=len;
+    for(unsigned j=0;j<word(b+6);j++){
+        pos=skip_name(b,n,pos,1);
+        if(pos<0 || pos+10>n)return 0;
+        int bytes=(int)word(b+pos+8);
+        if(pos+10+bytes>n)return 0;
+        if(word(b+pos)==1 && word(b+pos+2)==1 && bytes==4 &&
+           b[pos+10]!=0 && b[pos+10]!=127 && b[pos+10]<224)return 1;
+        pos+=10+bytes;
+    }
+    return 0;
+}
+
+static int probe_local(void) {
+    unsigned char q[]={0,0,1,0,0,1,0,0,0,0,0,0,7,'e','x','a','m','p','l','e',3,'c','o','m',0,0,1,0,1};
+    unsigned char answer[2048];
+    arc4random_buf(q,2);
+    struct sockaddr_in dst={.sin_family=AF_INET,.sin_port=htons(5353),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    int fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    if(fd<0)return 1;
+    struct pollfd p={fd,POLLIN,0};
+    int ok=0;
+    if(!connect(fd,(void*)&dst,sizeof(dst)) && send(fd,q,sizeof(q),0)==sizeof(q) &&
+       poll(&p,1,1500)>0 && (p.revents&POLLIN)){
+        int n=recv(fd,answer,sizeof(answer),MSG_DONTWAIT);
+        ok=positive_a(answer,n,q,sizeof(q));
+    }
+    close(fd);
+    return !ok;
+}
+
 int main(int argc,char **argv) {
+    if(argc==2 && !strcmp(argv[1],"probe-local"))return probe_local();
     if(argc>=5 && !strcmp(argv[1],"route"))return relay(argv[2],argv[3],argc-4,argv+4);
     return 2;
 }

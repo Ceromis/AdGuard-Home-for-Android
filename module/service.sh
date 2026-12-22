@@ -419,6 +419,7 @@ service_running() {
   esac
 }
 
+audit_ticks=0
 log_ticks=0
 manual_cleaned=0           # 是否已执行手动停止的清理
 failures=0                 # 连续启动失败次数（用于指数退避）
@@ -493,7 +494,10 @@ while :; do
       #   - 更新代理兼容配置
       #   - 启动/维护系统策略清理器
       guard_supervisor
-      "$CTL" sync >> "$DATA_DIR/logs/service.log" 2>&1
+      audit_ticks=$((audit_ticks+1))
+      audit=
+      if [ "$audit_ticks" -ge 6 ]; then audit_ticks=0; audit=audit; fi
+      "$CTL" sync "$audit" >> "$DATA_DIR/logs/service.log" 2>&1
       sync_ticks=0
     fi
   fi

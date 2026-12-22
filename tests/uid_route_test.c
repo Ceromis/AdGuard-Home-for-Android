@@ -23,5 +23,13 @@ int main(void) {
     assert(!lookup("  1: 0100007F:CD15 0100007F:0035 01 0:0 00:0 0 10123\n"));
     assert(!lookup("  1: 0100007F:CD14 0100007F:0036 01 0:0 00:0 0 10123\n"));
     assert(!lookup(ROW4 "invalid\n"));
-    puts("UID route checks passed");
+    unsigned char query[17]={0,1,1,0,0,1,0,0,0,0,0,0,0,0,1,0,1};
+    unsigned char reply[33]={0,1,129,128,0,1,0,1,0,0,0,0,0,0,1,0,1,
+                            192,12,0,1,0,1,0,0,0,5,0,4,1,2,3,4};
+    assert(positive_a(reply,33,query,17));
+    assert(!positive_a(reply,32,query,17));
+    reply[29]=0; assert(!positive_a(reply,33,query,17));
+    reply[29]=1; reply[3]=130; assert(!positive_a(reply,33,query,17));
+    reply[3]=128; reply[1]=2; assert(!positive_a(reply,33,query,17));
+    puts("UID route and DNS answer checks passed");
 }

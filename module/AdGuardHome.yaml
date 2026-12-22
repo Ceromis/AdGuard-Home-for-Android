@@ -118,7 +118,7 @@ statistics:
   ignored_enabled: false
 filters:
   - enabled: true
-    url: https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt
+    url: https://raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt
     name: GOODBYEADS
     id: 1721861846
   - enabled: true
@@ -135,7 +135,7 @@ filters:
     id: 1797552001
 whitelist_filters:
   - enabled: true
-    url: https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt
+    url: https://raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt
     name: GOODBYEADS
     id: 1721861844
   - enabled: true

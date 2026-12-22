@@ -262,23 +262,18 @@ app_clear() {
 }
 
 app_route() {
-  local snapshot=$1 netid=$2 servers="" server ids signature proto hits
+  local snapshot=$1 netid=$2 servers="" server ids signature hits
   [ -s "$APP_LIST" ] || return 1
   app_validate && [ -s "$APP_LIST" ] || return 1
   # A proxy can lose the original identity. Don't exempt the proxy UID by default.
   grep -Eq 'NetworkAgentInfo.*(ni\{VPN.*CONNECTED|Transports: VPN)' "$snapshot" && return 1
-  dns_redirect_installed || return 1
-  "$IPTABLES" -w 2 -t nat -C OUTPUT -p tcp -m tcp --dport 53 -j AGH_DNS >/dev/null 2>&1 || return 1
+  ensure_dns_redirect || return 1
   for server in $(active_network_servers "$snapshot" "$netid"); do
     is_usable_dns "$server" || continue
     case "$server" in *[!0-9.]*|''|180.184.1.1|180.184.2.2) continue ;; esac
     servers="$servers $server"
   done
   [ -n "$servers" ] || return 1
-  # Check the actual redirect, not only the OUTPUT jump.
-  for proto in udp tcp; do
-    "$IPTABLES" -w 2 -t nat -C AGH_DNS -p "$proto" -m "$proto" --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 || return 1
-  done
   ids=$(cut -d: -f1 "$APP_LIST" | sort -nu | tr '\n' ' ')
   [ -n "$ids" ] || return 1
   signature="$netid|$servers|$ids"
@@ -291,6 +286,16 @@ app_route() {
       hits=$(app_hits) && app_rules_match "$hits" || return 1
     elif app_retry_due; then
       app_relay_start "$(echo "$servers" | awk '{print $1}')" "$ids"
+    fi
+    if ! resolver_check_recent "$netid"; then
+      if ! takeover_path_healthy; then
+        # Keep the per-app route and original network servers. Never write
+        # localhost over a whitelist route on a transient upstream timeout.
+        dns_redirect_complete && local_dns_ready || return 1
+        resolver_call "$netid" $servers || return 1
+        log "reapplied per-app DNS servers after failed system lookup netid=$netid"
+      fi
+      resolver_mark_checked "$netid" >/dev/null 2>&1 || :
     fi
     return 0
   fi

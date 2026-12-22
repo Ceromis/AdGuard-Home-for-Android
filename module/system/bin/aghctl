@@ -544,7 +544,7 @@ resolver_mark_active() {
   state_set resolver_active 1
 }
 
-resolver_health_recent() {
+resolver_check_recent() {
   local netid=$1 now checked age
   [ "$(state_get resolver_health_boot_id)" = "$(current_boot_id)" ] || return 1
   [ "$(state_get resolver_health_netid)" = "$netid" ] || return 1
@@ -556,7 +556,7 @@ resolver_health_recent() {
   [ "$age" -ge 0 ] && [ "$age" -lt 300 ]
 }
 
-resolver_mark_healthy() {
+resolver_mark_checked() {
   state_set resolver_health_boot_id "$(current_boot_id)"
   state_set resolver_health_netid "$1"
   state_set resolver_health_checked_at "$(boot_seconds)"
@@ -602,11 +602,7 @@ dns_probe_blocked() {
 }
 
 # ------------------------------------------------------------------------------
-# dns_redirect_installed - 检查 OUTPUT 的 DNS 重定向链是否仍然生效。
-# 只要这条规则在,无论 Android DNSResolver 指向 127.0.0.1 还是运营商 DNS,
-# 本机发出的 53 端口查询都会被送进 AdGuard Home(5353)。iptables 才是
-# 真正的过滤路径,DNSResolver 覆盖只是附加的一条捷径。
-# ------------------------------------------------------------------------------
+# Both transport protocols require a jump and a terminal redirect.
 dns_redirect_complete() {
   local proto
   [ -n "$IPTABLES" ] || return 1
@@ -617,49 +613,55 @@ dns_redirect_complete() {
   return 0
 }
 
-dns_redirect_installed() {
-  [ -n "$IPTABLES" ] || return 1
-  "$IPTABLES" -w 2 -t nat -C OUTPUT -p udp -m udp --dport 53 -j AGH_DNS >/dev/null 2>&1
+# DNSResolver sends to 127.0.0.1:53, so the OUTPUT jump alone is
+# insufficient. Repair missing rules without flushing the whitelist chain.
+ensure_dns_redirect() {
+  local proto
+  dns_redirect_complete && return 0
+  [ -n "$IPTABLES" ] && local_dns_ready || return 1
+  table_available "$IPTABLES" nat || return 1
+  if ! "$IPTABLES" -w 2 -t nat -nL AGH_DNS >/dev/null 2>&1; then
+    # If creation fails, this may be lock contention. Never flush an existing chain.
+    "$IPTABLES" -w 2 -t nat -N AGH_DNS 2>/dev/null || return 1
+    setup_chain "$IPTABLES" AGH_DNS 180.184.1.1 180.184.2.2 || return 1
+  else
+    for proto in udp tcp; do
+      # Only a definite rule miss (1) allows an insert. Lock or parser
+      # errors must not create duplicates on every audit.
+      "$IPTABLES" -w 2 -t nat -C AGH_DNS -p "$proto" -m "$proto" --dport 53 -j REDIRECT --to-ports 5353 >/dev/null 2>&1 || {
+        [ "$?" = 1 ] || return 1
+        "$IPTABLES" -w 2 -t nat -A AGH_DNS -p "$proto" -m "$proto" --dport 53 -j REDIRECT --to-ports 5353 || return 1
+      }
+      "$IPTABLES" -w 2 -t nat -C OUTPUT -p "$proto" -m "$proto" --dport 53 -j AGH_DNS >/dev/null 2>&1 || {
+        [ "$?" = 1 ] || return 1
+        "$IPTABLES" -w 2 -t nat -I OUTPUT 1 -p "$proto" -m "$proto" --dport 53 -j AGH_DNS || return 1
+      }
+    done
+  fi
+  dns_redirect_complete || return 1
+  log "repaired IPv4 UDP/TCP DNS redirection to 5353"
 }
 
-# ------------------------------------------------------------------------------
-# takeover_path_healthy - 判断 DNS 接管路径是否健康(1.2.9-beta2 修正)。
-#
-# 旧实现以 ping example.com / www.iana.org 能否解析来判定"接管是否破坏了
-# 系统 DNS"。但这两个域名要经过 AdGuard Home 的上游才能解析:当所有加密
-# 上游都超时(例如运营商阻断 IP 字面量 DoH),ping 只会返回 "unknown host",
-# 而回环监听器与 DNSResolver 覆盖其实都完好。模块据此误判接管失败,回滚到
-# iptables-only 并写入 resolver_blocked,把一次外部环境故障放大成整轮开机
-# 都无法恢复的锁死。
-#
-# 现在的判据:
-#   1. 回环监听器必须在(接管目标存在);
-#   2. 公网域名解析成功 -> 一定健康;
-#   3. 解析失败但 iptables 重定向仍在 -> 归因于上游不可达,保持接管;
-#   4. 解析失败且重定向也丢了 -> 才是真正的接管损坏,交给调用方回滚。
-# 上游可用性属于 AdGuard Home 自己的职责(fallback_dns / load_balance /
-# upstream_timeout),不应拆掉一条完好的本地路径。
-# ------------------------------------------------------------------------------
 takeover_path_healthy() {
-  local_dns_ready || {
-    log "loopback DNS listener disappeared; treating the resolver takeover as broken"
-    return 1
-  }
-  if dns_probe_host example.com && dns_probe_host www.iana.org; then
+  DNS_CHECK=unconfirmed
+  local_dns_ready && ensure_dns_redirect || return 1
+  command -v ping >/dev/null 2>&1 || { log "DNS unconfirmed: ping unavailable"; return 0; }
+  if dns_probe_host example.com || dns_probe_host www.iana.org; then
+    DNS_CHECK=verified
     return 0
   fi
-  if dns_redirect_installed; then
-    log "public-name resolution failed but the iptables DNS redirect is still installed; attributing it to upstream reachability, not to the takeover"
+  # An offline upstream is not evidence against the system resolver. Only
+  # reassert when the same name resolves locally but fails twice via Android.
+  if ! "$MODDIR/system/bin/aghuid" probe-local; then
+    log "DNS unconfirmed: system probes and direct 5353 lookup failed; retaining current rules"
     return 0
   fi
-  log "public-name resolution failed and the iptables DNS redirect is missing; treating the resolver takeover as broken"
+  if dns_probe_host example.com; then
+    DNS_CHECK=verified
+    return 0
+  fi
+  log "DNS mismatch: local 5353 answered but Android resolution repeatedly failed"
   return 1
-}
-
-resolver_filtering_healthy() {
-  # 与 takeover_path_healthy 共用判据:一次上游超时不能再被当成"接管丢失"
-  # 而在每轮同步里反复重新写入 127.0.0.1。
-  takeover_path_healthy
 }
 
 system_dns_probe() {
@@ -865,12 +867,12 @@ resolver_takeover() {
     # restored the router DNS on every sync, creating a recurring leak window.
     # Keep the saved original servers and re-assert localhost in place.
     if [ "$(state_active)" = "1" ]; then
-      if resolver_health_recent "$netid"; then
+      if resolver_check_recent "$netid"; then
         rm -f "$snapshot"
         return 0
       fi
-      if resolver_filtering_healthy; then
-        resolver_mark_healthy "$netid" >/dev/null 2>&1 || :
+      if takeover_path_healthy; then
+        resolver_mark_checked "$netid" >/dev/null 2>&1 || :
         rm -f "$snapshot"
         return 0
       fi
@@ -892,6 +894,11 @@ resolver_takeover() {
   # Persist the rollback requirement before touching IDnsResolver.  A failed
   # verification must restore the saved servers too; marking only after the
   # probe leaves localhost installed when stop() kills the local resolver.
+  if ! ensure_dns_redirect; then
+    log "refusing localhost DNS without complete redirection for netid=$netid"
+    if [ "$fresh" = 1 ]; then resolver_clear_state; else resolver_restore || :; fi
+    return 1
+  fi
   if ! resolver_mark_active; then
     log "could not persist resolver rollback state for netid=$netid"
     resolver_restore >/dev/null 2>&1 || :
@@ -914,8 +921,8 @@ resolver_takeover() {
   if system_dns_probe; then
     state_set resolver_blocked ''
     iptables_fallback_clear
-    resolver_mark_healthy "$netid" >/dev/null 2>&1 || :
-    log "DNSResolver netid=$netid -> 127.0.0.1 (verified)"
+    resolver_mark_checked "$netid" >/dev/null 2>&1 || :
+    log "DNSResolver netid=$netid -> 127.0.0.1 ($DNS_CHECK)"
     return 0
   fi
   log "DNSResolver takeover broke system DNS for netid=$netid; falling back to iptables-only mode"
@@ -923,12 +930,18 @@ resolver_takeover() {
   # even when system DNS points to external servers
   if resolver_restore; then
     resolver_mark_blocked "$netid"
+    if ! dns_redirect_complete; then
+      iptables_fallback_clear
+      log "resolver restored, but DNS redirect is incomplete; fallback not active"
+      return 1
+    fi
     # Mark iptables fallback mode
     state_set iptables_fallback_netid "$netid"
     state_set iptables_fallback_started "$(portable_date '+%Y-%m-%d %H:%M:%S')"
     log "iptables fallback active: DNS traffic will be intercepted via iptables redirect"
   else
     log "critical: resolver rollback failed for netid=$netid; state retained"
+    return 1
   fi
   # Return 0 to indicate partial success (iptables mode)
   return 0
@@ -1017,6 +1030,9 @@ reset_browser_network_state() {
 
 sync_all() {
   local resolver_result=0
+  if [ "$1" = audit ] && is_running; then
+    ensure_dns_redirect || log "DNS redirect audit failed; retrying on next audit"
+  fi
   sync_ipv6_dns_fallback || log "IPv6 DNS fallback synchronization failed"
   # The supervisor watcher already reconciles external subscriptions.
   resolver_sync || resolver_result=$?
@@ -1462,6 +1478,7 @@ migrate_config() {
     /^[^ ]/ {
       if ($0 ~ /^http:/) section = "http"
       else if ($0 ~ /^dns:/) section = "dns"
+      else if ($0 ~ /^(filters|whitelist_filters):/) section = "filters"
       else section = ""
     }
     section == "http" && /^  address:/ {
@@ -1473,6 +1490,10 @@ migrate_config() {
       if (http_host != "127.0.0.1" || http_port_num !~ /^[0-9][0-9]*$/ || http_port_num < 1 || http_port_num > 65535 || http_port_num == 3001 || http_port_num == 5353) {
         $0 = "  address: 127.0.0.1:3000"
       }
+    }
+    section == "filters" && ($0 == "    url: https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/dns.txt" ||
+                             $0 == "    url: https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt") {
+      sub("ghfast[.]top/", "")
     }
     section == "dns" && /^  port:/ { $0 = "  port: 5353" }
     $0 == "  - '\''||z23r562938.iask.in^$importa'\''" { $0 = "  - '\''||z23r562938.iask.in^$important'\''" }
@@ -1546,6 +1567,7 @@ set_http_port() {
     /^[^ ]/ {
       if ($0 ~ /^http:/) section = "http"
       else if ($0 ~ /^dns:/) section = "dns"
+      else if ($0 ~ /^(filters|whitelist_filters):/) section = "filters"
       else section = ""
     }
     section == "http" && /^  address:/ { $0 = "  address: 127.0.0.1:" port }
@@ -1922,7 +1944,7 @@ case "$1" in
   cleanup) result=0; stop_app_cleaner || result=1; resolver_restore || result=1; remove_iptables_rules; iptables_fallback_clear; echo rules-removed; exit "$result" ;;
   recover) stop ;;
   resolver-sync) resolver_sync ;;
-  sync) sync_all ;;
+  sync) sync_all "$2" ;;
   proxy-enable) proxy_control enable ;;
   proxy-disable) proxy_control disable ;;
   proxy-status) proxy_control status ;;
