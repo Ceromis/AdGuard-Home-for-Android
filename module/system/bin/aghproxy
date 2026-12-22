@@ -471,18 +471,24 @@ sync_configs() {
   process_pattern clash_module '/data/media/0/Android/Clash/*.yml'
   process_android_apps
   process_manual_paths
-  echo "$DETECTED" > "$STATE_DIR/detected"
-  chmod 600 "$STATE_DIR/detected" 2>/dev/null
+  local old_detected=
+  read -r old_detected 2>/dev/null < "$STATE_DIR/detected" || :
+  if [ "$old_detected" != "$DETECTED" ]; then
+    echo "$DETECTED" > "$STATE_DIR/detected"
+    chmod 600 "$STATE_DIR/detected" 2>/dev/null
+  fi
   restart_changed
   for meta in "$STATE_DIR"/state/*.state; do
     [ -f "$meta" ] && managed=$((managed + 1))
   done
   if [ "$DETECTED" -gt 0 ]; then
-    printf 'adapted\n' > "$ACTIVE_FILE" 2>/dev/null
-    chmod 600 "$ACTIVE_FILE" 2>/dev/null
+    if [ ! -s "$ACTIVE_FILE" ]; then
+      printf 'adapted\n' > "$ACTIVE_FILE" 2>/dev/null
+      chmod 600 "$ACTIVE_FILE" 2>/dev/null
+    fi
     echo "active detected=$DETECTED managed=$managed"
   else
-    rm -f "$ACTIVE_FILE"
+    [ ! -f "$ACTIVE_FILE" ] || rm -f "$ACTIVE_FILE"
     echo waiting-for-proxy
   fi
 }

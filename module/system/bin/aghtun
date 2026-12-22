@@ -40,6 +40,20 @@ if grep -q '^MODDIR=/data/adb/modules/adguardhome$' "$ctl"; then
   sed 's|^MODDIR=/data/adb/modules/adguardhome$|MODDIR=${AGH_MODDIR:-/data/adb/modules/adguardhome}|' "$ctl" > "$ctl.new" &&
     sh -n "$ctl.new" && chmod 700 "$ctl.new" && mv -f "$ctl.new" "$ctl" || exit 1
 fi
+# Both released controllers launch the same runner. Keep the executable's
+# PID and provide a fallback for a rollback to a module without aghlog.
+if grep -Fq '"$AGHRUN_BIN" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR"' "$ctl" &&
+   ! grep -Fq 'system/bin/aghlog' "$ctl"; then
+  sed '
+    /^start_mihomo() {/a\
+  set -- "$AGHRUN_BIN"\
+  if [ -x "$MODDIR/system/bin/aghlog" ]; then\
+    set -- "$MODDIR/system/bin/aghlog" "$MIHOMO_LOG" "$AGHRUN_BIN"\
+  fi
+    s/"$AGHRUN_BIN" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR"/"$@" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR"/g
+  ' "$ctl" > "$ctl.new" && sh -n "$ctl.new" &&
+    chmod 700 "$ctl.new" && mv -f "$ctl.new" "$ctl" || exit 1
+fi
 simplify_profile() {
   local config=$1 work=$2 tmp=$1.manual.$$
   [ -f "$config" ] && [ ! -L "$config" ] || return 0

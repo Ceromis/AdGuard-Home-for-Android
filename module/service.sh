@@ -27,9 +27,6 @@ PROXY_CTL=$MODDIR/system/bin/aghproxy             # 外部代理兼容控制脚�
 # ------------------------------------------------------------------------------
 STATE_FILE=$DATA_DIR/adgyaml                          # 唯一运行时状态文件（adgyaml）
 AGH_STATE_LIB=$MODDIR/system/bin/aghstate             # 共享状态读写实现
-LOG_MAX_BYTES=${AGH_LOG_MAX_BYTES:-524288}        # 单个日志文件最大大小（默认 512KB）
-LOG_KEEP_BYTES=${AGH_LOG_KEEP_BYTES:-262144}      # 日志裁剪后保留大小（默认 256KB）
-LOG_MAINT_PID=                                    # 日志维护子进程 PID
 PROXY_WATCH_PID=                                  # 代理监控子进程 PID
 
 # ------------------------------------------------------------------------------
@@ -143,90 +140,25 @@ chmod 755 "$AGH_BIN" "$CTL" "$BRIDGE" "$PROXY_CTL" "$MODDIR/system/bin/aghappcle
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# trim_log_file - 裁剪单个日志文件
-# 参数：$1 = 日志文件路径
-# 功能：当日志文件超过 LOG_MAX_BYTES 时，只保留末尾 LOG_KEEP_BYTES 的内容
-#       防止日志文件无限增长占用存储空间
-# ------------------------------------------------------------------------------
-trim_log_file() {
-  local file=$1 size temp
-  [ -f "$file" ] || return 0                                    # 文件不存在则跳过
-  size=$(wc -c < "$file" 2>/dev/null) || return 0               # 获取文件大小
-  case "$size" in
-    ''|*[!0-9]*) return 0 ;;                                    # 大小无效则跳过
-  esac
-  [ "$size" -le "$LOG_MAX_BYTES" ] && return 0                  # 未超过限制则跳过
-  temp=$file.trim.$$
-  if tail -c "$LOG_KEEP_BYTES" "$file" > "$temp" 2>/dev/null; then
-    # 使用 mv -f 做原子替换，避免 cat 写到一半被 SIGTERM / 系统重启打断，
-    # 否则日志会从关键截断点开始丢失,而那通常正是事后诊断需要的现场。
-    mv -f "$temp" "$file"
-  else
-    rm -f "$temp"
-  fi
-}
-
-# ------------------------------------------------------------------------------
-# trim_logs - 裁剪所有日志文件
-# 功能：遍历日志目录，对每个 .log 文件执行裁剪
-# ------------------------------------------------------------------------------
+# One metadata pass for all files, including pre-upgrade open logs.
 trim_logs() {
-  local file
-  for file in "$DATA_DIR"/logs/*.log; do
-    trim_log_file "$file"
-  done
+  "$MODDIR/system/bin/aghlog" --trim "$DATA_DIR"/logs/*.log 8>&- || :
 }
 
-# ------------------------------------------------------------------------------
-# seconds_until_midnight - 计算距离午夜的秒数
-# 返回：距离下一个午夜的秒数，用于定时执行日志维护
-# ------------------------------------------------------------------------------
-seconds_until_midnight() {
-  local now hour minute second
-  now=$(portable_date '+%H %M %S') || return 1
-  set -- $now
-  hour=${1#0}                                                   # 去除前导零
-  minute=${2#0}
-  second=${3#0}
-  [ -n "$hour" ] || hour=0
-  [ -n "$minute" ] || minute=0
-  [ -n "$second" ] || second=0
-  echo $((86400 - hour * 3600 - minute * 60 - second))
-}
-
-# ------------------------------------------------------------------------------
-# maintain_logs - 日志维护主循环（子进程运行）
-# 功能：在午夜时分执行日志裁剪，防止日志文件过大
-#       通过后台运行，避免阻塞主监督循环
-# ------------------------------------------------------------------------------
-maintain_logs() {
-  local delay sleeper
-  trap '[ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null; exit 0' HUP INT TERM
-  while :; do
-    delay=$(seconds_until_midnight) || delay=86400               # 计算等待时间
-    portable_sleep "$delay" &                                    # 后台休眠等待午夜
-    sleeper=$!
-    wait "$sleeper" || exit 0                                    # 等待休眠结束或被中断
-    sleeper=
-    trim_logs                                                    # 执行日志裁剪
-    portable_sleep 1                                             # 避免在同一午夜重复执行
-  done
-}
-
-# ==============================================================================
 # 代理状态监控函数
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
 # watch_proxy_state - 监控代理运行状态（子进程运行）
-# 功能：每 3 秒检查一次代理状态，当检测到代理网络变化时重新安装 DNS 规则
+# 功能：每 10 秒检查一次代理状态，当检测到代理网络变化时重新安装 DNS 规则
 #       这确保了代理启动/停止时 DNS 接管能正确更新
 # ------------------------------------------------------------------------------
 watch_proxy_state() {
   local result
   trap 'exit 0' HUP INT TERM
   while module_present; do
-    if [ ! -x "$BOX_CTL" ] || [ ! -f "$DATA_DIR/proxy/run/desired" ]; then
+    if [ -f "$DATA_DIR/proxy-compat/enabled" ] &&
+       { [ ! -x "$BOX_CTL" ] || [ ! -f "$DATA_DIR/proxy/run/desired" ]; }; then
       result=$("$PROXY_CTL" watch 2>/dev/null) || result=
       case "$result" in
         "active detected="*)
@@ -237,7 +169,7 @@ watch_proxy_state() {
           ;;
       esac
     fi
-    portable_sleep 3
+    portable_sleep 10
   done
 }
 
@@ -389,7 +321,6 @@ start_bridge() {
 # ------------------------------------------------------------------------------
 cleanup_on_exit() {
   trap - HUP INT TERM                                            # 清除信号处理
-  [ -n "$LOG_MAINT_PID" ] && kill "$LOG_MAINT_PID" 2>/dev/null  # 停止日志维护子进程
   [ -n "$PROXY_WATCH_PID" ] && kill "$PROXY_WATCH_PID" 2>/dev/null  # 停止代理监控子进程
   module_present || exit 0
   [ -x "$BOX_CTL" ] && "$BOX_CTL" stop >> "$DATA_DIR/logs/service.log" 2>&1
@@ -401,7 +332,6 @@ cleanup_on_exit() {
 
 handoff_on_usr1() {
   trap - HUP INT TERM USR1
-  [ -n "$LOG_MAINT_PID" ] && kill "$LOG_MAINT_PID" 2>/dev/null
   [ -n "$PROXY_WATCH_PID" ] && kill "$PROXY_WATCH_PID" 2>/dev/null
   echo "$(portable_date '+%Y-%m-%d %H:%M:%S') service supervisor handed off to updated module" >> "$DATA_DIR/logs/service.log"
   exit 0
@@ -415,11 +345,8 @@ trap handoff_on_usr1 USR1
 # 启动后台子进程
 # ==============================================================================
 
-# 启动日志维护子进程（每天午夜裁剪日志）
-maintain_logs 8>&- &
-LOG_MAINT_PID=$!
 
-# 启动代理状态监控子进程（每 3 秒检查代理状态）
+# 启动代理状态监控子进程（每 10 秒检查代理状态）
 watch_proxy_state 8>&- &
 PROXY_WATCH_PID=$!
 
@@ -431,7 +358,6 @@ start_bridge || echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control bridge faile
 # settings owned by uninstall.sh or a replacement supervisor.
 guard_supervisor() {
   if ! module_present || [ "$(cat "$DATA_DIR/work/supervisor.pid" 2>/dev/null)" != "$$" ]; then
-    [ -z "$LOG_MAINT_PID" ] || kill "$LOG_MAINT_PID" 2>/dev/null
     [ -z "$PROXY_WATCH_PID" ] || kill "$PROXY_WATCH_PID" 2>/dev/null
     exit 0
   fi
@@ -478,18 +404,30 @@ fi
 # ==============================================================================
 
 service_running() {
+  # Do not start a full control shell every five seconds for a known live PID.
+  local pid name
+  pid=$(state_get pid 2>/dev/null)
+  case "$pid" in ''|0*|1|*[!0-9]*) ;; *)
+    if [ "/proc/$pid/exe" -ef "$AGH_BIN" ] &&
+       read -r name 2>/dev/null < "/proc/$pid/comm" && [ "$name" = AdGuardHome ]; then
+      return 0
+    fi ;;
+  esac
   case "$("$CTL" status 2>/dev/null)" in
     running|'running (iptables fallback)') return 0 ;;
     *) return 1 ;;
   esac
 }
 
+log_ticks=0
 manual_cleaned=0           # 是否已执行手动停止的清理
 failures=0                 # 连续启动失败次数（用于指数退避）
 sync_ticks=0               # 同步计数器（每 2 个 tick 执行一次 sync）
 
 while :; do
   guard_supervisor
+  log_ticks=$((log_ticks+1))
+  if [ "$log_ticks" -ge 60 ]; then trim_logs; log_ticks=0; fi
   # 确保控制桥始终运行
   start_bridge || echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control bridge restart failed" >> "$DATA_DIR/logs/service.log"
 

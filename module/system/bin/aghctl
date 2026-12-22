@@ -986,7 +986,7 @@ start_app_cleaner() {
     ''|*[!0-9]*|0) ;;
     *)
       if agh_pid_matches "$pid" aghappclean; then
-        kill -USR1 "$pid" 2>/dev/null
+        [ "$1" = monitor ] || kill -USR1 "$pid" 2>/dev/null
         return 0
       fi
       ;;
@@ -1018,11 +1018,10 @@ reset_browser_network_state() {
 sync_all() {
   local resolver_result=0
   sync_ipv6_dns_fallback || log "IPv6 DNS fallback synchronization failed"
-  if ! box_desired; then
-    proxy_control sync >/dev/null 2>&1 || log "proxy compatibility sync failed"
-  fi
+  # The supervisor watcher already reconciles external subscriptions.
   resolver_sync || resolver_result=$?
-  start_app_cleaner
+  start_app_cleaner monitor
+  box_desired || return "$resolver_result"
   box_control sync >/dev/null 2>&1 || log "built-in proxy sync failed"
   return "$resolver_result"
 }
@@ -1662,9 +1661,9 @@ start() {
   fi
   state_set pid 0
   if [ -n "$CA_BUNDLE" ] && [ -s "$CA_BUNDLE" ]; then
-    SSL_CERT_FILE="$CA_BUNDLE" "$AGH_BIN" --no-check-update -c "$CONFIG" -w "$DATA_DIR/work" 9>&- 8>&- >> "$LOG_FILE" 2>&1 &
+    SSL_CERT_FILE="$CA_BUNDLE" "$MODDIR/system/bin/aghlog" "$LOG_FILE" "$AGH_BIN" --no-check-update -c "$CONFIG" -w "$DATA_DIR/work" 9>&- 8>&- &
   else
-    "$AGH_BIN" --no-check-update -c "$CONFIG" -w "$DATA_DIR/work" 9>&- 8>&- >> "$LOG_FILE" 2>&1 &
+    "$MODDIR/system/bin/aghlog" "$LOG_FILE" "$AGH_BIN" --no-check-update -c "$CONFIG" -w "$DATA_DIR/work" 9>&- 8>&- &
   fi
   local pid=$!
   state_set pid "$pid"

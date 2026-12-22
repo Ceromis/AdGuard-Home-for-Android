@@ -1,6 +1,5 @@
 package com.adguardhome.android;
 
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -35,15 +34,24 @@ public final class LogExporter {
         if (files == null) return;
         byte[] buffer = new byte[16 * 1024];
         for (File file : files) {
+            if (!file.getCanonicalFile().equals(file.getAbsoluteFile())) continue;
             if (file.isDirectory()) {
                 addDirectory(zip, file, prefixLength);
                 continue;
             }
+            if (!file.isFile()) continue;
             String name = file.getAbsolutePath().substring(prefixLength).replace(File.separatorChar, '/');
             zip.putNextEntry(new ZipEntry(name));
-            try (BufferedInputStream input = new BufferedInputStream(new FileInputStream(file))) {
-                int count;
-                while ((count = input.read(buffer)) != -1) zip.write(buffer, 0, count);
+            try (FileInputStream input = new FileInputStream(file)) {
+                long end = input.getChannel().size();
+                long remaining = Math.min(end, 512L * 1024);
+                input.getChannel().position(end - remaining);
+                while (remaining > 0) {
+                    int count = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                    if (count <= 0) break;
+                    zip.write(buffer, 0, count);
+                    remaining -= count;
+                }
             }
             zip.closeEntry();
         }

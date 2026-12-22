@@ -287,6 +287,7 @@ trap 'clear_app_caches' USR1
 clear_app_caches
 force_system_policy
 
+passes=0
 while :; do
   before=$(boot_seconds)
   portable_sleep 60 || {
@@ -299,7 +300,12 @@ while :; do
     log "sleep provider returned without waiting; stopping the maintenance loop to avoid a busy spin"
     break
   fi
-  cleanup_targets
-  clear_app_caches
+  # Preserve policy checks, but avoid forcing repeated app cache rebuilds.
+  passes=$((passes+1))
+  if [ "$passes" -ge 30 ]; then
+    cleanup_targets
+    clear_app_caches
+    passes=0
+  fi
   force_system_policy
 done
