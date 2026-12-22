@@ -119,6 +119,9 @@ plugin_action() (
   else
     echo "缺少 unzip 解压工具"; exit 1
   fi
+  if [ -f "$stage/content/bin/aghlog" ]; then
+    chmod 700 "$stage/content/bin/aghlog" || exit 1
+  fi
   for file in aghbox mihomo aghrun; do
     chmod 700 "$stage/content/bin/$file" || exit 1
   done

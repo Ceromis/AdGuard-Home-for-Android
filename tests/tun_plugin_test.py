@@ -24,7 +24,7 @@ with zipfile.ZipFile(main) as m, zipfile.ZipFile(plugin) as z:
     assert digest == manifest["sha256"] and plugin.stat().st_size == manifest["size"]
     assert not any(n.startswith("proxy/") or n.endswith(("/aghrun", "/mihomo", "/aghbox")) for n in m.namelist())
     assert not {"module.prop", "customize.sh", "service.sh"}.intersection(z.namelist())
-    assert {"bin/aghbox", "bin/mihomo", "bin/aghrun", "proxy/config.yaml", "plugin.json"} <= set(z.namelist())
+    assert {"bin/aghbox", "bin/mihomo", "bin/aghrun", "bin/aghlog", "proxy/config.yaml", "plugin.json"} <= set(z.namelist())
     assert not any(n.startswith("/") or ".." in n.split("/") for n in z.namelist())
     assert m.read("system/bin/aghplugins") == (root/"module/system/bin/aghplugins").read_bytes()
     assert "system/etc/agh-tun-verify.jar" in m.namelist()
@@ -91,7 +91,7 @@ mkdir -p data/logs data/proxy-compat data/plugins/other data/work
 touch data/proxy/subscriptions.tsv data/logs/proxy.log data/logs/mihomo.log
 touch data/proxy-compat/subscription.url data/logs/proxy-compat.log data/plugins/other/keep data/work/dns-apps.list
 plugin_action plugin-install && exit 15
-echo '{"version":"1.0.0"}' > data/plugins/tun/plugin.json
+echo '{"version":"1.0.1"}' > data/plugins/tun/plugin.json
 plugin_action plugin-install || exit 16
 [ -f data/proxy/subscriptions.tsv ] && [ -f data/proxy/config.yaml ] || exit 17
 touch data/proxy/run/desired data/fail

@@ -74,6 +74,21 @@ static void drain(int fd, const char *path) {
 }
 
 int main(int argc, char **argv) {
+    // Bound I/O before counting lines. A single old line may span gigabytes.
+    if (argc == 3 && !strcmp(argv[1], "--tail")) {
+        int fd = open(argv[2], O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1) return 1;
+        const off_t cap = 24*1024;
+        ssize_t n = pread(fd, tail, cap, st.st_size > cap ? st.st_size-cap : 0);
+        close(fd);
+        if (n <= 0) return 1;
+        size_t start = 0;
+        if (st.st_size > cap) {
+            while (start < (size_t)n && (tail[start] & 0xc0) == 0x80) start++;
+        }
+        return write_all(1, tail+start, n-start) != 0;
+    }
     if (argc >= 3 && !strcmp(argv[1], "--trim")) {
         int failed = 0;
         for (int i=2; i<argc; i++) if (store(argv[i], NULL, 0)) failed = 1;

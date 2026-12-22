@@ -7,6 +7,8 @@ trap 'rm -f "$dir/core.log" "$dir/alias" "$dir/id"; rmdir "$dir"' EXIT
 file=$dir/core.log
 truncate -s 12884901888 "$file"
 echo saved >> "$file"
+[ "$("$bin" --tail "$file" | wc -c)" -eq 24576 ]
+[ "$("$bin" --tail "$file" | tail -c 6)" = saved ]
 exec 7>>"$file"
 inode=$(stat -c %i "$file")
 "$bin" --trim "$file"
@@ -29,3 +31,17 @@ size=$(stat -c %s "$file")
 [ "$size" -gt 32768 ] && [ "$size" -le 32840 ] || exit 1
 tail -c 46 "$file" | grep -q suppressed
 echo "32 MiB flood: $size bytes written, PID preserved"
+# Test the actual controller read path without starting Mihomo.
+if [ -r ./aghbox ]; then
+  sed -n '/^cmd_logs() {/,/^}/p' ./aghbox > "$dir/read.sh"
+  . "$dir/read.sh"
+  rm -f "$dir/read.sh"
+  AGHLOG_BIN=$bin LOG_FILE=$file MIHOMO_LOG=$file
+  seq 1 120 > "$file"
+  cmd_logs | awk '/^[0-9]/{n++}END{exit n!=140}'
+  truncate -s 12884901888 "$file"
+  echo last-message >> "$file"
+  [ "$(cmd_logs | wc -c)" -lt 50000 ]
+  [ "$(cmd_logs | tail -c 13)" = last-message ]
+  echo "controller byte and line limits passed"
+fi

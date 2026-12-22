@@ -21,6 +21,11 @@ LOG_FILE=$LOG_DIR/proxy.log
 MIHOMO_LOG=$LOG_DIR/mihomo.log
 MIHOMO_BIN=$PLUGIN_DIR/bin/mihomo
 AGHRUN_BIN=$PLUGIN_DIR/bin/aghrun
+AGHLOG_BIN=$PLUGIN_DIR/bin/aghlog
+# Older marketplaces set execute bits only on the original three binaries.
+if [ -f "$AGHLOG_BIN" ] && [ ! -x "$AGHLOG_BIN" ]; then
+  chmod 700 "$AGHLOG_BIN" || exit 1
+fi
 BOX_CONFIG=$PROXY_DIR/box.config
 CONFIG_YAML=$PROXY_DIR/config.yaml
 SUBS_TSV=$PROXY_DIR/subscriptions.tsv
@@ -76,6 +81,7 @@ portable_sleep() {
 log() {
   mkdir -p "$LOG_DIR" 2>/dev/null
   echo "$(portable_date '+%Y-%m-%d %H:%M:%S') [proxy] $*" >> "$LOG_FILE"
+  "$AGHLOG_BIN" --trim "$LOG_FILE" 2>/dev/null || :
 }
 
 acquire_box_lock() {
@@ -100,12 +106,17 @@ acquire_box_lock() {
   done
   echo "$$" > "$LOCK_DIR/pid" 2>/dev/null
   LOCK_OWNER=$$
+  LOCK_ACTION=$2
   trap 'release_box_lock' EXIT HUP INT TERM
   return 0
 }
 
 release_box_lock() {
   if [ "$LOCK_OWNER" = "$$" ]; then
+    case "$LOCK_ACTION" in
+      sync|detach) ;;
+      *) "$AGHLOG_BIN" --trim "$LOG_FILE" "$MIHOMO_LOG" "$RUN_DIR/check.log" "$RUN_DIR/manual-check.log" 2>/dev/null || : ;;
+    esac
     rm -rf "$LOCK_DIR" 2>/dev/null
     LOCK_OWNER=
   fi
@@ -250,6 +261,9 @@ port_listening() {
 }
 
 start_mihomo() {
+  [ -x "$AGHLOG_BIN" ] || { echo "代理日志组件缺失，请重新安装插件"; return 1; }
+  "$AGHLOG_BIN" --trim "$LOG_FILE" "$MIHOMO_LOG" 2>/dev/null || :
+  set -- "$AGHLOG_BIN" "$MIHOMO_LOG" "$AGHRUN_BIN"
   load_box_config
   if [ ! -x "$MIHOMO_BIN" ]; then
     log "mihomo binary missing: $MIHOMO_BIN"
@@ -292,7 +306,7 @@ start_mihomo() {
   # 启动前先校验配置，语法有误时直接返回，不破坏现有防火墙与 DNS
   if ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
     local reason
-    reason=$(tail -n 5 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ' | cut -c1-220)
+    reason=$("$AGHLOG_BIN" --tail "$RUN_DIR/check.log" 2>/dev/null | tail -n 5 | tr '\r\n' ' ' | cut -c1-220)
     log "mihomo config check failed: $reason"
     echo "failed: 代理配置校验失败（$reason）"
     return 1
@@ -300,9 +314,9 @@ start_mihomo() {
 
   rm -f "$UNIX_SOCK" 2>/dev/null || :
   if [ -s "$CA_BUNDLE" ]; then
-    SSL_CERT_FILE="$CA_BUNDLE" "$AGHRUN_BIN" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR" 8>&- 9>&- >> "$MIHOMO_LOG" 2>&1 &
+    SSL_CERT_FILE="$CA_BUNDLE" "$@" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR" 8>&- 9>&- &
   else
-    "$AGHRUN_BIN" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR" 8>&- 9>&- >> "$MIHOMO_LOG" 2>&1 &
+    "$@" "$BOX_UID" "$BOX_GID" "$MIHOMO_BIN" -d "$PROXY_DIR" 8>&- 9>&- &
   fi
   local pid=$!
   echo "$pid" > "$PID_FILE"
@@ -328,7 +342,7 @@ start_mihomo() {
 
   rm -f "$PID_FILE"
   local err
-  err=$(tail -n 10 "$MIHOMO_LOG" 2>/dev/null | grep -aiE "error|fatal|panic|bind|address already in use" | tail -n 1 | cut -c1-200)
+  err=$("$AGHLOG_BIN" --tail "$MIHOMO_LOG" 2>/dev/null | tail -n 10 | grep -aiE "error|fatal|panic|bind|address already in use" | tail -n 1 | cut -c1-200)
   log "mihomo failed to start: $err"
   echo "failed: Mihomo 启动失败${err:+（$err）}"
   return 1
@@ -938,7 +952,7 @@ cmd_reload() {
   fi
   if ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
     local reason
-    reason=$(tail -n 5 "$RUN_DIR/check.log" 2>/dev/null | tr '\r\n' ' ' | cut -c1-220)
+    reason=$("$AGHLOG_BIN" --tail "$RUN_DIR/check.log" 2>/dev/null | tail -n 5 | tr '\r\n' ' ' | cut -c1-220)
     echo "failed: 配置校验失败（$reason）"
     return 1
   fi
@@ -1117,10 +1131,10 @@ cmd_reset_config() {
 
 cmd_logs() {
   echo "=== 代理控制日志 ==="
-  [ -r "$LOG_FILE" ] && tail -n 60 "$LOG_FILE" 2>/dev/null || echo "（暂无日志）"
+  [ -s "$LOG_FILE" ] && "$AGHLOG_BIN" --tail "$LOG_FILE" 2>/dev/null | tail -n 60 || echo "（暂无日志）"
   echo ""
   echo "=== Mihomo 内核日志 ==="
-  [ -r "$MIHOMO_LOG" ] && tail -n 80 "$MIHOMO_LOG" 2>/dev/null || echo "（暂无日志）"
+  [ -s "$MIHOMO_LOG" ] && "$AGHLOG_BIN" --tail "$MIHOMO_LOG" 2>/dev/null | tail -n 80 || echo "（暂无日志）"
 }
 
 . "$MODDIR/system/bin/aghguard" || exit 1

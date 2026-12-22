@@ -63,7 +63,7 @@ AdGuard Home 本地 Web/API 地址默认为 `http://127.0.0.1:3000`，可在管�
 
 在安卓控制中心点「编辑」，可分别添加过滤保护和代理磁贴。过滤保护仅暂停或恢复过滤，需先启动 AdGuard Home。代理磁贴需要安装 Mihomo 插件。
 
-管理器 91、模块 1210030 搭配插件 1.0.1 时，代理概览可查看最近 24 小时、7 天或 30 天的运行时长和流量。按 Mihomo 计数，包含经过它的直连流量，与订阅服务商的计费口径可能不同。每分钟左右采样一次，启动和停止时补采。只保存本地汇总计数，按小时清理超过 30 天的样本，停用期间在下次采样时清理。
+管理器 91、模块 1210030 搭配插件 1.0.1 或更高版本时，代理概览可查看最近 24 小时、7 天或 30 天的运行时长和流量。按 Mihomo 计数，包含经过它的直连流量，与订阅服务商的计费口径可能不同。每分钟左右采样一次，启动和停止时补采。只保存本地汇总计数，按小时清理超过 30 天的样本，停用期间在下次采样时清理。
 
 在「代理 → 规则 → 订阅管理」添加订阅。点「更新订阅」可单独刷新，代理停止时也能更新缓存。启动代理后，在手动节点列表选择订阅，再点具体节点切换出口。多份订阅同时启用时，节点名前的序号用来区分不同来源的同名节点。
 
@@ -74,7 +74,7 @@ AdGuard Home 本地 Web/API 地址默认为 `http://127.0.0.1:3000`，可在管�
 ### 发布代理插件
 
 1. 调整 `plugin/plugin.json` 的三段式版本号，构建并检查插件 ZIP。已发布的版本与文件名不可复用。
-2. 在持有发布密钥的 Windows 账户下使用 PowerShell 7 执行 `pwsh -File plugin/sign-manifest.ps1 -Zip dist/AGH-Mihomo-1.0.1-arm64.zip -Minimum 1210020`（按实际版本替换文件名）。脚本使用 Windows CNG 密钥 `Ceromis.AdGuard.Tun.Manifest.v1`，只输出签名清单。
+2. 在持有发布密钥的 Windows 账户下使用 PowerShell 7 执行 `pwsh -File plugin/sign-manifest.ps1 -Zip dist/AGH-Mihomo-1.0.2-arm64.zip -Minimum 1210020`（按实际版本替换文件名）。脚本使用 Windows CNG 密钥 `Ceromis.AdGuard.Tun.Manifest.v1`，只输出签名清单。
 3. 将生成的 `plugin/manifest.json` 复制到 `tun/manifest.json`，与新 ZIP 一起提交至 GitHub main，保留旧版 ZIP。更换签名公钥或插件接口需要同步更新主模块和管理器。自行构建时应使用自己的签名密钥、公钥及仓库地址。
 
 ## 总体架构
@@ -295,7 +295,7 @@ IFW 会影响本项目目标过滤策略，因此模块采用明确的备份、�
 | `/data/adb/agh/proxy-compat` | 代理路径、订阅、备份、文件状态和运行标记 |
 | `/data/adb/agh/ifw-backup` | 首次安装前的 IFW 快照 |
 
-AdGuard Home 和 Mihomo 的标准输出与错误输出按进程限流，每分钟最多写入 32 KiB 及一条限流提示。单文件将超过 512 KiB 时原地保留末尾 256 KiB。监督器启动时及正常运行期间约每 5 分钟检查其他模块日志。导出只读取每文件最后 512 KiB。DNS 查询记录和代理流量历史独立保存。升级后建议重启设备，让已运行的核心也使用新的日志限制。管理器导出日志时会将当前日志打包为：
+AdGuard Home 和 Mihomo 的标准输出与错误输出按进程限流，每分钟最多写入 32 KiB 及一条限流提示。Mihomo 1.0.2 自带日志限流组件。查询代理控制日志和核心日志时，每份最多读取末尾 24 KiB，再分别显示最近 60 行和 80 行。单文件将超过 512 KiB 时原地保留末尾 256 KiB。监督器启动时及正常运行期间约每 5 分钟检查其他模块日志。导出只读取每文件最后 512 KiB。DNS 查询记录和代理流量历史独立保存。升级后建议重启设备，让已运行的核心也使用新的日志限制。管理器导出日志时会将当前日志打包为：
 
 ```text
 /storage/emulated/0/Download/ADGlogs/ADGrizhi.zip
@@ -378,7 +378,7 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 | --- | --- |
 | `dist/AdGuardHome-Android-v<版本号>.zip` | 可刷入的模块，内含配套管理器 |
 | `dist/AdGuardHome-Android-performance.apk` | 同一次构建的独立管理器安装包 |
-| `dist/AGH-Mihomo-1.0.1-arm64.zip` | 可选代理插件，供管理器本地安装 |
+| `dist/AGH-Mihomo-1.0.2-arm64.zip` | 可选代理插件，供管理器本地安装 |
 | `AdGuardHome-Android-<版本号>-src-YYYYMMDD-HHmmss.zip` | 开发用源码归档，需解压后构建，不能直接刷入 |
 
 **请配套使用同一次构建的模块和 APK。** 每次构建都会生成新的控制桥凭据，即使版本名相同，混用也可能导致管理命令失败。源码归档保留 `BuildConstants.java.template`，由构建脚本生成带凭据的文件。

@@ -65,9 +65,9 @@ def main():
     with zipfile.ZipFile(plugin_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in ("plugin.json", "agh-api-1"):
             add(zf, os.path.join(project, "plugin", name), name, 0o644)
-        for name in ("aghbox", "aghrun", "mihomo"):
+        for name in ("aghbox", "aghrun", "aghlog", "mihomo"):
             add(zf, os.path.join(system_dir, "bin", name), "bin/" + name, 0o755)
-        for name in ("third_party/mihomo/NOTICE.txt", "third_party/surfing/LICENSE", "native/aghrun.c", "LICENSE"):
+        for name in ("third_party/mihomo/NOTICE.txt", "third_party/surfing/LICENSE", "native/aghrun.c", "native/aghlog.c", "LICENSE"):
             add(zf, os.path.join(project, name), name, 0o644)
         proxy_dir = os.path.join(module_dir, "proxy")
         if os.path.isdir(proxy_dir):
