@@ -33,21 +33,72 @@ if [ "$(getprop ro.product.cpu.abi)" != "arm64-v8a" ]; then
 fi
 chmod 755 "$MODPATH"/*.sh "$MODPATH"/system/bin/* 2>/dev/null
 
-# 校验副本，允许新核心试迁移，运行配置仍由正式启动的核心管理。
-check_install_config() (
-  local source=$DATA_DIR/AdGuardHome.yaml check_dir
-  [ -e "$source" ] || source=$MODPATH/AdGuardHome.yaml
-  umask 077
-  check_dir=$(mktemp -d /data/local/tmp/agh-install.XXXXXX) || exit 1
-  trap 'rm -rf "$check_dir"' EXIT
-  cp "$source" "$check_dir/AdGuardHome.yaml" || exit 1
+# Validate disposable copies. The core may migrate its input during checks.
+validate_install_yaml() {
+  local check_dir=$1
+  cp "$2" "$check_dir/AdGuardHome.yaml" || return 1
   "$MODPATH/system/bin/AdGuardHome" --no-check-update --check-config \
     -c "$check_dir/AdGuardHome.yaml" -w "$check_dir"
+}
+
+check_install_config() (
+  local source=$DATA_DIR/AdGuardHome.yaml check_dir backup candidate=
+  umask 077
+  check_dir=$(mktemp -d /data/local/tmp/agh-install.XXXXXX) || exit 1
+  trap 'if [ -n "$candidate" ]; then rm -f "$candidate"; fi; rm -rf "$check_dir"' EXIT
+  if [ ! -e "$source" ] && [ ! -L "$source" ]; then
+    echo "Fresh install: checking bundled AdGuardHome.yaml"
+    validate_install_yaml "$check_dir" "$MODPATH/AdGuardHome.yaml"
+    exit $?
+  fi
+  echo "Existing configuration: checking $source"
+  [ -f "$source" ] && [ ! -L "$source" ] || exit 1
+  cp "$source" "$check_dir/original" || exit 1
+  if validate_install_yaml "$check_dir" "$check_dir/original" > "$check_dir/report" 2>&1; then
+    exit 0
+  fi
+  if ! grep -Fq 'already defined' "$check_dir/report"; then
+    cat "$check_dir/report"
+    exit 1
+  fi
+  # Limit recovery to known direct children of dns. Other mappings and
+  # repeated subscription fields must never be deduplicated by indentation.
+  candidate=$(mktemp "$DATA_DIR/.agh-repair.XXXXXX") || exit 1
+  if ! awk '
+    /^[^[:space:]#]/ {
+      dns = ($0 ~ /^dns:[[:space:]]*(#.*)?$/)
+      if (dns && ++sections > 1) exit 2
+    }
+    dns && /^  (port|anonymize_client_ip|ratelimit|ratelimit_subnet_len_ipv4|ratelimit_subnet_len_ipv6):[[:space:]]/ {
+      key=$1
+      if (key=="anonymize_client_ip:" ? $2 !~ /^(true|false)$/ : $2 !~ /^[0-9]+$/) exit 2
+      if (NF>2 && $3 !~ /^#/) exit 2
+      if (seen[key]++) { removed++; next }
+    }
+    {print}
+    END {if (!removed) exit 2}
+  ' "$check_dir/original" > "$candidate"; then
+    cat "$check_dir/report"
+    exit 1
+  fi
+  validate_install_yaml "$check_dir" "$candidate" || exit 1
+  [ ! -L "$DATA_DIR/work" ] && [ ! -L "$DATA_DIR/work/backups" ] || exit 1
+  mkdir -p "$DATA_DIR/work/backups" || exit 1
+  backup=$(mktemp "$DATA_DIR/work/backups/AdGuardHome.yaml.duplicate.XXXXXX") || exit 1
+  cp "$check_dir/original" "$backup" && cmp -s "$check_dir/original" "$backup" || exit 1
+  if [ -L "$source" ] || ! cmp -s "$source" "$backup"; then
+    echo "Configuration changed during validation. Retry installation."
+    exit 1
+  fi
+  chmod 600 "$candidate" && mv -f "$candidate" "$source" || exit 1
+  candidate=
+  echo "Repaired duplicate DNS keys (first values kept). Backup: $backup"
 )
 if ! config_check=$(check_install_config 2>&1); then
   ui_print "$config_check"
   abort "The bundled AdGuard Home cannot read this configuration. Installation cancelled."
 fi
+ui_print "$config_check"
 ui_print "- Configuration check passed"
 
 # 初始化日志目录

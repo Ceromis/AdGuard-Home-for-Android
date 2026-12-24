@@ -7,6 +7,7 @@ The app APK is embedded as system/etc/agh-dns-helper.apk and module.prop is
 replaced by the freshly copied release version.
 """
 import os
+import re
 import sys
 import json
 import zipfile
@@ -25,12 +26,34 @@ def add(zf, path, arcname, mode):
             raise ValueError("Unexpected carriage return in " + arcname)
     zf.writestr(zi, data)
 
+def check_dns_template(path):
+    """Check the bundled template's two-space DNS mapping before writing a ZIP."""
+    seen = {}
+    in_dns = False
+    with open(path, encoding="utf-8") as template:
+        for number, line in enumerate(template, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line[0].isspace():
+                in_dns = line.split("#", 1)[0].strip() == "dns:"
+                if not in_dns:
+                    continue
+                key = "dns"
+            elif in_dns and (match := re.match(r"^  ([a-zA-Z0-9_]+):(?:\s|$)", line)):
+                key = "dns." + match[1]
+            else:
+                continue
+            if key in seen:
+                raise ValueError(f"{path}: duplicate {key} on lines {seen[key]} and {number}")
+            seen[key] = number
+
 def main():
     if len(sys.argv) != 5:
         print("usage: build_zip.py <module_dir> <output_zip> <app_apk> <module_prop>", file=sys.stderr)
         return 1
     module_dir, output_zip, app_apk, module_prop = sys.argv[1:5]
 
+    check_dns_template(os.path.join(module_dir, "AdGuardHome.yaml"))
     root_scripts = ["action.sh", "customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh"]
     with zipfile.ZipFile(output_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         add(zf, os.path.join(module_dir, "AdGuardHome.yaml"), "AdGuardHome.yaml", 0o644)
