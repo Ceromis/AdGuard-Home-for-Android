@@ -1,6 +1,6 @@
 id=adguardhome
 name=AdGuard Home for Android
-version=1.2.10-beta10
-versionCode=1210035
+version=1.2.10-beta11
+versionCode=1210036
 author=Ceromis（主导开发）/ Ling（共创）
 description=本地 DNS 去广告和原生管理器，代理插件可在设置中按需下载。支持 ARM64 Magisk / KernelSU。
