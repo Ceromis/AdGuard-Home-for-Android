@@ -91,7 +91,7 @@ mkdir -p data/logs data/proxy-compat data/plugins/other data/work
 touch data/proxy/subscriptions.tsv data/logs/proxy.log data/logs/mihomo.log
 touch data/proxy-compat/subscription.url data/logs/proxy-compat.log data/plugins/other/keep data/work/dns-apps.list
 plugin_action plugin-install && exit 15
-echo '{"version":"1.0.1"}' > data/plugins/tun/plugin.json
+echo '{"version":"1.0.2"}' > data/plugins/tun/plugin.json
 plugin_action plugin-install || exit 16
 [ -f data/proxy/subscriptions.tsv ] && [ -f data/proxy/config.yaml ] || exit 17
 touch data/proxy/run/desired data/fail

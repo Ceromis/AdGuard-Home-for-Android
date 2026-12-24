@@ -322,7 +322,7 @@ start_mihomo() {
   echo "$pid" > "$PID_FILE"
 
   local waited=0
-  while [ "$waited" -lt 50 ]; do
+  while [ "$waited" -lt 53 ]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
@@ -331,7 +331,7 @@ start_mihomo() {
       log "mihomo started (pid=$pid unix=$UNIX_SOCK)"
       return 0
     fi
-    portable_sleep 0.2
+    if [ "$waited" -lt 4 ]; then portable_sleep 0.05; else portable_sleep 0.2; fi
     waited=$((waited + 1))
   done
 
@@ -416,7 +416,7 @@ sync_local_ips() {
       "$IPTABLES" -w 5 -t mangle -A AGH_PROXY_LOCAL4 -d "$ip" -j RETURN 2>/dev/null || :
     done
   fi
-  if table_available "$IPTABLES" nat && "$IPTABLES" -w 5 -t nat -S AGH_PROXY_LOCAL4 >/dev/null 2>&1; then
+  if "$IPTABLES" -w 5 -t nat -S AGH_PROXY_LOCAL4 >/dev/null 2>&1; then
     "$IPTABLES" -w 5 -t nat -F AGH_PROXY_LOCAL4 2>/dev/null
     for ip in $("$SYS_IP" -4 addr show 2>/dev/null | awk '/inet / {print $2}' | grep -vE '^127\.'); do
       "$IPTABLES" -w 5 -t nat -A AGH_PROXY_LOCAL4 -d "$ip" -j RETURN 2>/dev/null || :
@@ -431,24 +431,59 @@ sync_local_ips() {
   fi
 }
 
+# Read each table once. Never replay shell text from the firewall. On older
+# builds lacking -S, fall back to explicit removal of the known targets.
+clean_proxy_table() {
+  local tool=$1 table=$2 scope=$3 rules chain chains present="" hook
+  rules=$("$tool" -w 5 -t "$table" -S 2>/dev/null) || rules=
+  if [ -z "$rules" ]; then
+    table_available "$tool" "$table" || return 0
+  fi
+  if [ "$table" = filter ]; then
+    chains=AGH_PROXY_INPUT
+  else
+    chains="AGH_PROXY_DNS_EXT AGH_PROXY_DNS_LOC"
+    if [ "$scope" = all ]; then
+      chains="$chains AGH_PROXY_EXT AGH_PROXY_LOC AGH_PROXY_BYPASS AGH_PROXY_DIVERT AGH_PROXY_LOCAL4 AGH_PROXY_LOCAL6"
+    fi
+  fi
+  for chain in $chains; do
+    case "$rules" in ""|*" $chain"*) ;; *) continue ;; esac
+    present="$present $chain"
+    case "$chain" in
+      AGH_PROXY_INPUT) hook=INPUT ;;
+      AGH_PROXY_EXT|AGH_PROXY_DNS_EXT) hook=PREROUTING ;;
+      AGH_PROXY_LOC|AGH_PROXY_DNS_LOC) hook=OUTPUT ;;
+      AGH_PROXY_DIVERT)
+        while "$tool" -w 5 -t "$table" -D PREROUTING -p tcp -m socket -j "$chain" 2>/dev/null; do :; done
+        continue ;;
+      *) continue ;;
+    esac
+    while "$tool" -w 5 -t "$table" -D "$hook" -j "$chain" 2>/dev/null; do :; done
+  done
+  # Release cross-chain references before deleting any chain.
+  for chain in $present; do "$tool" -w 5 -t "$table" -F "$chain" 2>/dev/null || :; done
+  for chain in $present; do "$tool" -w 5 -t "$table" -X "$chain" 2>/dev/null || :; done
+  if [ "$scope" = all ] && [ "$tool" = "$IPTABLES" ] && [ "$table" = nat ]; then
+    case "$rules" in ""|*DNAT*) ;; *) return 0 ;; esac
+    for hook in OUTPUT PREROUTING; do
+      while "$tool" -w 5 -t nat -D "$hook" -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null; do :; done
+    done
+  fi
+}
+
 remove_standalone_dns_rules() {
   local tool table
   for tool in "$IPTABLES" "$IP6TABLES"; do
     for table in nat mangle; do
-      table_available "$tool" "$table" || continue
-      while "$tool" -w 5 -t "$table" -D PREROUTING -j AGH_PROXY_DNS_EXT 2>/dev/null; do :; done
-      while "$tool" -w 5 -t "$table" -D OUTPUT -j AGH_PROXY_DNS_LOC 2>/dev/null; do :; done
-      "$tool" -w 5 -t "$table" -F AGH_PROXY_DNS_EXT 2>/dev/null || :
-      "$tool" -w 5 -t "$table" -X AGH_PROXY_DNS_EXT 2>/dev/null || :
-      "$tool" -w 5 -t "$table" -F AGH_PROXY_DNS_LOC 2>/dev/null || :
-      "$tool" -w 5 -t "$table" -X AGH_PROXY_DNS_LOC 2>/dev/null || :
+      clean_proxy_table "$tool" "$table" dns
     done
   done
 }
 
 install_standalone_dns_rules() {
   local ap
-  remove_standalone_dns_rules
+  [ "${1:-}" = clean ] || remove_standalone_dns_rules
   if table_available "$IPTABLES" nat; then
     "$IPTABLES" -w 5 -t nat -N AGH_PROXY_DNS_EXT 2>/dev/null || :
     "$IPTABLES" -w 5 -t nat -F AGH_PROXY_DNS_EXT
@@ -490,15 +525,15 @@ install_standalone_dns_rules() {
 
 ensure_agh_dns_exempt_mihomo() {
   # 保障 Mihomo (0:3005) 发出的直连 DNS 不被 AGH_DNS/AGH_DNS6 劫持回环
-  if table_available "$IPTABLES" nat && "$IPTABLES" -w 5 -t nat -S AGH_DNS >/dev/null 2>&1; then
+  if "$IPTABLES" -w 5 -t nat -S AGH_DNS >/dev/null 2>&1; then
     "$IPTABLES" -w 5 -t nat -C AGH_DNS -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || \
       "$IPTABLES" -w 5 -t nat -I AGH_DNS 1 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || :
   fi
-  if table_available "$IP6TABLES" nat && "$IP6TABLES" -w 5 -t nat -S AGH_DNS6 >/dev/null 2>&1; then
+  if "$IP6TABLES" -w 5 -t nat -S AGH_DNS6 >/dev/null 2>&1; then
     "$IP6TABLES" -w 5 -t nat -C AGH_DNS6 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || \
       "$IP6TABLES" -w 5 -t nat -I AGH_DNS6 1 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || :
   fi
-  if table_available "$IP6TABLES" filter && "$IP6TABLES" -w 5 -t filter -S AGH_DNS6_BLOCK >/dev/null 2>&1; then
+  if "$IP6TABLES" -w 5 -t filter -S AGH_DNS6_BLOCK >/dev/null 2>&1; then
     "$IP6TABLES" -w 5 -t filter -C AGH_DNS6_BLOCK -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || \
       "$IP6TABLES" -w 5 -t filter -I AGH_DNS6_BLOCK 1 -m owner --uid-owner "$BOX_UID" --gid-owner "$BOX_GID" -j RETURN 2>/dev/null || :
   fi
@@ -508,7 +543,7 @@ apply_dns_mode() {
   load_box_config
   if is_agh_running; then
     ensure_agh_dns_exempt_mihomo
-    remove_standalone_dns_rules
+    [ "${1:-}" = clean ] || remove_standalone_dns_rules
     if helper_call agh-synergy-enable "$AGH_CONFIG" "$SYNERGY_BACKUP" "$dns_port" >> "$LOG_FILE" 2>&1; then
       echo "active" > "$SYNERGY_FILE"
       log "AGH + Mihomo DNS synergy active (AGH -> 127.0.0.1:$dns_port)"
@@ -516,12 +551,11 @@ apply_dns_mode() {
     fi
     log "AGH DNS synergy API call failed; falling back to standalone proxy DNS"
   fi
-  install_standalone_dns_rules
+  install_standalone_dns_rules "${1:-}"
   echo "standalone" > "$SYNERGY_FILE"
 }
 
 remove_dns_synergy() {
-  remove_standalone_dns_rules
   if [ -f "$SYNERGY_BACKUP" ]; then
     if helper_call agh-synergy-disable "$AGH_CONFIG" "$SYNERGY_BACKUP" >> "$LOG_FILE" 2>&1; then
       log "AGH original upstream DNS restored"
@@ -552,15 +586,15 @@ tun_forward_disable() {
 
 tun_forward_enable() {
   local waited=0
-  tun_forward_disable
+  # enable_proxy_rules already removed stale routes and forwarding rules.
   if [ "$enable_ap_proxy" != "true" ]; then
     "$SYS_IP" rule add not iif lo goto 9010 pref 8990 2>/dev/null || :
     "$SYS_IP" -6 rule add not iif lo goto 9010 pref 8990 2>/dev/null || :
     return 0
   fi
-  while [ "$waited" -lt 10 ]; do
+  while [ "$waited" -lt 19 ]; do
     "$SYS_IP" link show "$tun_device" >/dev/null 2>&1 && break
-    portable_sleep 0.5
+    if [ "$waited" -lt 10 ]; then portable_sleep 0.05; else portable_sleep 0.5; fi
     waited=$((waited + 1))
   done
   "$SYS_IP" link show "$tun_device" >/dev/null 2>&1 || { log "tun device $tun_device did not appear"; return 1; }
@@ -584,8 +618,7 @@ tun_forward_enable() {
 }
 
 destroy_proxy_rules() {
-  local tool table chain
-  remove_standalone_dns_rules
+  local tool table
 
   while "$SYS_IP" rule del fwmark "$MARK_ID" table "$TABLE_ID" pref "$TABLE_ID" 2>/dev/null; do :; done
   while "$SYS_IP" route del local default dev lo table "$TABLE_ID" 2>/dev/null; do :; done
@@ -593,27 +626,10 @@ destroy_proxy_rules() {
   while "$SYS_IP" -6 route del local default dev lo table "$TABLE_ID" 2>/dev/null; do :; done
 
   for tool in "$IPTABLES" "$IP6TABLES"; do
-    if table_available "$tool" filter; then
-      while "$tool" -w 5 -t filter -D INPUT -j AGH_PROXY_INPUT 2>/dev/null; do :; done
-      "$tool" -w 5 -t filter -F AGH_PROXY_INPUT 2>/dev/null || :
-      "$tool" -w 5 -t filter -X AGH_PROXY_INPUT 2>/dev/null || :
-    fi
-    for table in mangle nat; do
-      table_available "$tool" "$table" || continue
-      while "$tool" -w 5 -t "$table" -D PREROUTING -j AGH_PROXY_EXT 2>/dev/null; do :; done
-      while "$tool" -w 5 -t "$table" -D OUTPUT -j AGH_PROXY_LOC 2>/dev/null; do :; done
-      while "$tool" -w 5 -t "$table" -D PREROUTING -p tcp -m socket -j AGH_PROXY_DIVERT 2>/dev/null; do :; done
-      for chain in AGH_PROXY_EXT AGH_PROXY_LOC AGH_PROXY_BYPASS AGH_PROXY_DIVERT AGH_PROXY_LOCAL4 AGH_PROXY_LOCAL6; do
-        "$tool" -w 5 -t "$table" -F "$chain" 2>/dev/null || :
-        "$tool" -w 5 -t "$table" -X "$chain" 2>/dev/null || :
-      done
+    for table in filter mangle nat; do
+      clean_proxy_table "$tool" "$table" all
     done
   done
-
-  if table_available "$IPTABLES" nat; then
-    while "$IPTABLES" -w 5 -t nat -D OUTPUT -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null; do :; done
-    while "$IPTABLES" -w 5 -t nat -D PREROUTING -d "$FAKE_IP_V4" -p icmp -j DNAT --to-destination 127.0.0.1 2>/dev/null; do :; done
-  fi
 
   tun_forward_disable
   [ -w /proc/sys/net/netfilter/nf_conntrack_flush ] && echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush 2>/dev/null || :
@@ -925,7 +941,7 @@ cmd_start() {
     echo "failed: 代理防火墙规则安装失败，已安全回滚"
     return 1
   fi
-  apply_dns_mode
+  apply_dns_mode clean
   : > "$DESIRED_FILE"
   sample_usage force
   echo "running"
@@ -933,12 +949,14 @@ cmd_start() {
 }
 
 cmd_stop() {
+  load_box_config
   sample_usage force
   rm -f "$DESIRED_FILE"
   remove_dns_synergy
   destroy_proxy_rules
   stop_mihomo || return 1
-  am broadcast -a android.intent.action.CLEAR_DNS_CACHE >/dev/null 2>&1 || :
+  am broadcast --async -a android.intent.action.CLEAR_DNS_CACHE >/dev/null 2>&1 ||
+    am broadcast -a android.intent.action.CLEAR_DNS_CACHE >/dev/null 2>&1 || :
   echo "stopped"
   return 0
 }
@@ -962,13 +980,13 @@ cmd_reload() {
     start_mihomo || return 1
   fi
   enable_proxy_rules || { echo "failed: 规则刷新失败"; return 1; }
-  apply_dns_mode
+  apply_dns_mode clean
   echo "reloaded"
   return 0
 }
 
 cmd_status() {
-  ensure_proxy_dir >/dev/null 2>&1 || :
+  # Polling should never recursively chown an active profile or seed files.
   load_box_config
   local pid="" running=0 mem_kb=0 uptime="" eff="" synergy="inactive" rules_ok=0
   local sub_count=0 app_count=0 ext_compat="disabled" core_ver="v1.19.35"
@@ -1091,7 +1109,7 @@ cmd_apps_set() {
       cmd_reload || return 1
     else
       enable_proxy_rules || return 1
-      apply_dns_mode
+      apply_dns_mode clean
     fi
   fi
   echo "saved"
@@ -1185,7 +1203,7 @@ cmd_sync() {
     log "mihomo crashed; attempting recovery"
     start_mihomo || return 1
     enable_proxy_rules || return 1
-    apply_dns_mode
+    apply_dns_mode clean
     sample_usage force
     return 0
   fi
@@ -1193,7 +1211,9 @@ cmd_sync() {
   sync_local_ips
   if ! check_proxy_rules_ok; then
     log "proxy iptables rules drifted; rebuilding"
-    enable_proxy_rules || :
+    enable_proxy_rules || return 1
+    apply_dns_mode clean
+    return 0
   fi
   local cur_syn
   cur_syn=$(cat "$SYNERGY_FILE" 2>/dev/null)
