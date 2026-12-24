@@ -258,6 +258,7 @@ private fun delayColor(delayMs: Int, fallback: Color): Color = when {
 }
 
 private fun delayLabel(delayMs: Int): String = when {
+    delayMs == -3 -> "测速中…"
     delayMs == -2 -> "测速失败"
     delayMs < 0 -> "超时"
     delayMs == 0 -> "—"
@@ -343,7 +344,8 @@ fun ProxyTabPage(active: Boolean) {
     var nodeSearch by rememberSaveable { mutableStateOf("") }
     var sortByDelay by rememberSaveable { mutableStateOf(false) }
     var groupTesting by remember { mutableStateOf<String?>(null) }
-    var delayOverrides by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var testingNodes by remember { mutableStateOf(emptySet<String>()) }
+    var delayOverrides by remember(status.pid) { mutableStateOf<Map<String, Int>>(emptyMap()) }
 
     // Connections tab
     var connections by remember { mutableStateOf<ProxyConnectionsSnapshot?>(null) }
@@ -781,7 +783,7 @@ fun ProxyTabPage(active: Boolean) {
             ProxySection.PROXIES -> {
                 if (!status.running) {
                     item {
-                        ProxyCard("内置代理未运行", "启动后可手动选择节点、测速并查看订阅剩余流量。") {
+                        ProxyCard("内置代理未运行", "启动后可选择节点、测速并查看订阅剩余流量。") {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = { runBusyAction("内置代理已启动") { requireBoxOk(control.execute("box-start")) } },
@@ -826,11 +828,27 @@ fun ProxyTabPage(active: Boolean) {
 
                     val activeGroup = snap?.groups?.firstOrNull()
                     if (activeGroup != null) {
+                        val automatic = snap.automaticNode
+                        val autoSelected = automatic != null && activeGroup.now == ClashApiClient.AUTO
+                        val current = if (autoSelected) "自动选择 · " + automatic.orEmpty().ifBlank { "检测中" } else activeGroup.now
+                        val members = activeGroup.all.filterNot { automatic != null && it == ClashApiClient.AUTO }
                         item {
                             ProxyCard(
-                                title = "手动选择",
-                                subtitle = "当前：${activeGroup.now.ifBlank { "未选择" }} · 共 ${activeGroup.all.size} 个节点",
+                                title = "节点选择",
+                                subtitle = "当前：${current.ifBlank { "未选择" }} · 共 ${members.size} 个节点",
                             ) {
+                                if (automatic != null) {
+                                    FilterChip(
+                                        selected = autoSelected,
+                                        onClick = {
+                                            runBusyAction("已启用自动选择") {
+                                                ClashApiClient.chooseNode(ClashApiClient.AUTO)
+                                            }
+                                        },
+                                        enabled = !busy && !autoSelected,
+                                        label = { Text("自动选择 · 全部订阅") },
+                                    )
+                                }
                                 OutlinedTextField(
                                     value = nodeSearch,
                                     onValueChange = { nodeSearch = it },
@@ -864,7 +882,7 @@ fun ProxyTabPage(active: Boolean) {
                                                 groupTesting = null
                                             }
                                         },
-                                        enabled = groupTesting == null && !busy,
+                                        enabled = groupTesting == null && testingNodes.isEmpty() && !busy,
                                     ) {
                                         Icon(Icons.Rounded.Speed, null, Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
@@ -900,7 +918,7 @@ fun ProxyTabPage(active: Boolean) {
                                 }
                             }
                         }
-                        val filteredMembers = activeGroup.all
+                        val filteredMembers = members
                             .filter { selectedProvider == null || it in selectedProvider.members }
                             .filter { nodeSearch.isBlank() || it.contains(nodeSearch.trim(), ignoreCase = true) }
                             .let { list ->
@@ -914,7 +932,7 @@ fun ProxyTabPage(active: Boolean) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 row.forEach { member ->
                                     val info = nodesMap[member]
-                                    val delayMs = delayOverrides[member] ?: info?.delayMs ?: 0
+                                    val delayMs = if (member in testingNodes) -3 else delayOverrides[member] ?: info?.delayMs ?: 0
                                     val isSelected = member == activeGroup.now
                                     ProxyNodeTile(
                                         name = member,
@@ -929,9 +947,28 @@ fun ProxyTabPage(active: Boolean) {
                                             }
                                         },
                                         onTestSingle = {
-                                            scope.launch {
-                                                val d = withContext(Dispatchers.IO) { ClashApiClient.testNodeDelay(member) }
-                                                delayOverrides = delayOverrides + (member to d)
+                                            if (groupTesting == null && member !in testingNodes) {
+                                                val source = selectedProvider ?: snap.providers.firstOrNull { member in it.members }
+                                                val pid = status.pid
+                                                testingNodes = testingNodes + member
+                                                scope.launch {
+                                                    try {
+                                                        val d = withContext(Dispatchers.IO) {
+                                                            ClashApiClient.testNodeDelay(member, source?.name)
+                                                        }
+                                                        if (pid == status.pid) delayOverrides = delayOverrides + (member to d)
+                                                    } catch (e: CancellationException) {
+                                                        throw e
+                                                    } catch (e: Exception) {
+                                                        if (pid == status.pid) {
+                                                            val code = if (e.message?.contains("HTTP 504") == true) -1 else -2
+                                                            delayOverrides = delayOverrides + (member to code)
+                                                            Toast.makeText(context, boxFriendlyError(e), Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    } finally {
+                                                        testingNodes = testingNodes - member
+                                                    }
+                                                }
                                             }
                                         },
                                     )
@@ -2084,7 +2121,7 @@ private fun ProxyNodeTile(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    delayLabel(delayMs),
+                    if (delayMs == 0) "测速" else delayLabel(delayMs),
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = delayColor(delayMs, MaterialTheme.colorScheme.onSurfaceVariant),

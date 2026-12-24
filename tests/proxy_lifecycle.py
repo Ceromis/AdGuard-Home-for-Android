@@ -39,6 +39,7 @@ optimize_kernel() { :; }
 log() { :; }
 is_agh_running() { return 0; }
 helper_call() { echo "$1" >> helper; }
+synergy_call() { helper_call "$@"; }
 sample_usage() { :; }
 am() { :; }
 mode=empty

@@ -788,7 +788,13 @@ private fun OverviewPage(active: Boolean, pluginReady: Boolean, openApps: () -> 
                             runCatching { requireControlSuccess(control.execute("box-$action")) }
                         }
                         result.onFailure { Toast.makeText(context, friendlyError(it), Toast.LENGTH_LONG).show() }
-                        refreshProxy()
+                        // Only acknowledge an actual completed controller command.
+                        result.onSuccess { response ->
+                            when (response.output.trim()) {
+                                "running" -> proxyRunning = true
+                                "stopped" -> proxyRunning = false
+                            }
+                        }
                     } finally { proxyBusy = false }
                 }
             }

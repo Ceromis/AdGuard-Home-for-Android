@@ -79,9 +79,9 @@ portable_sleep() {
 }
 
 log() {
-  mkdir -p "$LOG_DIR" 2>/dev/null
+  [ -d "$LOG_DIR" ] || mkdir -p "$LOG_DIR" 2>/dev/null
   echo "$(portable_date '+%Y-%m-%d %H:%M:%S') [proxy] $*" >> "$LOG_FILE"
-  "$AGHLOG_BIN" --trim "$LOG_FILE" 2>/dev/null || :
+  [ "$LOCK_ACTION" = start ] || "$AGHLOG_BIN" --trim "$LOG_FILE" 2>/dev/null || :
 }
 
 acquire_box_lock() {
@@ -260,6 +260,49 @@ port_listening() {
   ss -ln 2>/dev/null | grep -qE "[:.]${port}([[:space:]]|$)"
 }
 
+# Only extend the simplified, managed subscription profile. A standalone
+# url-test group consumes the same filtered providers, never its parent.
+prepare_selection() {
+  local tmp="$RUN_DIR/selector.$$" active=0
+  grep -q '^# >>> AGH_PROXY_SUBS_BEGIN >>>' "$CONFIG_YAML" || return 0
+  grep -q '^  - name: 手动节点$' "$CONFIG_YAML" || return 0
+  grep -q '^    - "sub-[0-9][0-9]*"$' "$CONFIG_YAML" && active=1
+  if grep -q '^    # AGH_AUTO_BEGIN$' "$CONFIG_YAML"; then
+    [ "$active" = 0 ] || return 0
+    grep -q '^    # AGH_AUTO_END$' "$CONFIG_YAML" || return 1
+    sed '/^    # AGH_AUTO_BEGIN$/,/^    # AGH_AUTO_END$/d' "$CONFIG_YAML" > "$tmp" || return 1
+  else
+    [ "$active" = 1 ] || return 0
+    grep -q '^  - name: 自动选择$' "$CONFIG_YAML" && return 0
+    awk '
+      {print}
+      /^  - name: 手动节点$/ {n=NR; next}
+      n && NR==n+1 && /^    type: select$/ {ok=1}
+      ok && NR==n+2 && /^    <<: [*]A$/ {
+        print "    # AGH_AUTO_BEGIN"
+        print "    proxies: [自动选择]"
+        print "  - name: 自动选择"
+        print "    type: url-test"
+        print "    <<: *A"
+        print "    url: https://www.gstatic.com/generate_204"
+        print "    interval: 300"
+        print "    lazy: true"
+        print "    tolerance: 50"
+        print "    # AGH_AUTO_END"
+        changed=1
+      }
+      END {if (!changed) exit 1}
+    ' "$CONFIG_YAML" > "$tmp" || { rm -f "$tmp"; return 0; }
+  fi
+  if chmod 600 "$tmp" && agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" -f "$tmp" > "$RUN_DIR/manual-check.log" 2>&1 &&
+     mv -f "$tmp" "$CONFIG_YAML"; then
+    selector_validated=1
+  else
+    rm -f "$tmp"
+    log "selector migration skipped: check manual-check.log"
+  fi
+}
+
 start_mihomo() {
   [ -x "$AGHLOG_BIN" ] || { echo "代理日志组件缺失，请重新安装插件"; return 1; }
   "$AGHLOG_BIN" --trim "$LOG_FILE" "$MIHOMO_LOG" 2>/dev/null || :
@@ -276,7 +319,9 @@ start_mihomo() {
     return 1
   fi
   if is_mihomo_running; then
-    return 0
+    "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" GET /version >/dev/null 2>&1 && return 0
+    echo "failed: 代理进程仍在运行，控制接口未就绪"
+    return 1
   fi
 
   # 若内核不支持 TPROXY，启动核心前先切至 REDIRECT 端口，确保零多余端口且降级可用。
@@ -284,27 +329,36 @@ start_mihomo() {
     helper_call enable-redir-fallback "$CONFIG_YAML" "$redir_port" >> "$LOG_FILE" 2>&1 || :
   fi
 
-  # Add the manual selector to existing built-in profiles only.
-  if grep -q '^A: &A' "$CONFIG_YAML" && ! grep -q 'name: 手动节点' "$CONFIG_YAML" &&
-     grep -q '^  - name: 总模式$' "$CONFIG_YAML" && grep -q '^  - name: ALL·延迟最低$' "$CONFIG_YAML"; then
-    local tmp="$CONFIG_YAML.manual.$$"
-    if awk '
-      /^  - name:/ { main=($0=="  - name: 总模式") }
-      /^  - name: ALL·延迟最低$/ {print "  - name: 手动节点"; print "    type: select"; print "    <<: *A"}
-      {print}
-      main && /^      - ALL·延迟最低$/ {print "      - 手动节点"; added=1}
-      END {if (!added) exit 1}
-    ' "$CONFIG_YAML" > "$tmp" && chmod 600 "$tmp" &&
-      agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" -f "$tmp" > "$RUN_DIR/manual-check.log" 2>&1; then
-      mv -f "$tmp" "$CONFIG_YAML"
-    else
-      rm -f "$tmp"
-      log "manual selector migration skipped"
+  # Cache only successful preflight checks. Mihomo still parses all inputs on
+  # every launch; no traffic is intercepted until its API actually responds.
+  local selector_validated=0 fingerprint="" checked=""
+  fingerprint=$(sha256sum "$CONFIG_YAML" "$PLUGIN_DIR/plugin.json" 2>/dev/null) || fingerprint=
+  checked=$(cat "$RUN_DIR/preflight.sha256" 2>/dev/null)
+  if [ -z "$fingerprint" ] || [ "$checked" != "$fingerprint" ]; then
+    # Add the manual selector to existing built-in profiles only.
+    if grep -q '^A: &A' "$CONFIG_YAML" && ! grep -q 'name: 手动节点' "$CONFIG_YAML" &&
+       grep -q '^  - name: 总模式$' "$CONFIG_YAML" && grep -q '^  - name: ALL·延迟最低$' "$CONFIG_YAML"; then
+      local tmp="$CONFIG_YAML.manual.$$"
+      if awk '
+        /^  - name:/ { main=($0=="  - name: 总模式") }
+        /^  - name: ALL·延迟最低$/ {print "  - name: 手动节点"; print "    type: select"; print "    <<: *A"}
+        {print}
+        main && /^      - ALL·延迟最低$/ {print "      - 手动节点"; added=1}
+        END {if (!added) exit 1}
+      ' "$CONFIG_YAML" > "$tmp" && chmod 600 "$tmp" &&
+        agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" -f "$tmp" > "$RUN_DIR/manual-check.log" 2>&1; then
+        mv -f "$tmp" "$CONFIG_YAML"
+      else
+        rm -f "$tmp"
+        log "manual selector migration skipped"
+      fi
     fi
-  fi
 
-  # 启动前先校验配置，语法有误时直接返回，不破坏现有防火墙与 DNS
-  if ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+    prepare_selection || return 1
+    fingerprint=$(sha256sum "$CONFIG_YAML" "$PLUGIN_DIR/plugin.json" 2>/dev/null) || fingerprint=
+  fi
+  if [ "$selector_validated" != 1 ] && { [ -z "$fingerprint" ] || [ "$checked" != "$fingerprint" ]; } &&
+     ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
     local reason
     reason=$("$AGHLOG_BIN" --tail "$RUN_DIR/check.log" 2>/dev/null | tail -n 5 | tr '\r\n' ' ' | cut -c1-220)
     log "mihomo config check failed: $reason"
@@ -322,22 +376,27 @@ start_mihomo() {
   echo "$pid" > "$PID_FILE"
 
   local waited=0
-  while [ "$waited" -lt 53 ]; do
+  while [ "$waited" -lt 57 ]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
     if [ -S "$UNIX_SOCK" ] && "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" GET /version >/dev/null 2>&1; then
       chmod 600 "$UNIX_SOCK" 2>/dev/null || :
+      if [ -n "$fingerprint" ] && [ "$fingerprint" != "$checked" ]; then
+        printf '%s\n' "$fingerprint" > "$RUN_DIR/preflight.sha256"
+      fi
       log "mihomo started (pid=$pid unix=$UNIX_SOCK)"
       return 0
     fi
-    if [ "$waited" -lt 4 ]; then portable_sleep 0.05; else portable_sleep 0.2; fi
+    if [ "$waited" -lt 8 ]; then portable_sleep 0.025; else portable_sleep 0.2; fi
     waited=$((waited + 1))
   done
 
   if is_mihomo_running; then
-    log "mihomo process alive (pid=$pid) but unix socket slow to respond"
-    return 0
+    log "mihomo controller not ready; refusing traffic takeover"
+    stop_mihomo || return 1
+    echo "failed: 代理接口启动超时，未接管流量"
+    return 1
   fi
 
   rm -f "$PID_FILE"
@@ -539,12 +598,95 @@ ensure_agh_dns_exempt_mihomo() {
   fi
 }
 
+# Keep the same line-oriented backup as BuiltInProxyHelper. Use the system
+# HTTP client only for the local AGH API and simple, round-trippable values.
+# Never pass credentials or upstream addresses on the command line.
+agh_local_api() {
+  local code endpoint=$1 out=$2 file=${3:-}
+  set --
+  if [ -n "$file" ]; then set -- -H "Content-Type: application/json" --data-binary "@$file"; fi
+  code=$(/system/bin/curl -q --noproxy '*' --connect-timeout 1 --max-time 5 \
+    --max-filesize 131072 -s -o "$out" "$@" -w '%{http_code}' -K - \
+    "http://127.0.0.1:$api_port/control/$endpoint" <<EOF
+user = "root:root"
+EOF
+  ) || return 1
+  case "$code" in 2??) return 0 ;; *) return 1 ;; esac
+}
+
+local_api_port() {
+  [ -x /system/bin/curl ] || return 1
+  api_port=$(awk '/^http:/{h=1;next} /^[^ ]/{h=0} h && /^  address: 127[.]0[.]0[.]1:[0-9]+$/ {sub(/^.*:/,"");print;exit}' "$AGH_CONFIG")
+  [ -n "$api_port" ]
+}
+
+fast_synergy() (
+  umask 077
+  local_api_port || exit 1
+  temp=$(mktemp -d "$RUN_DIR/dns.XXXXXX") || exit 1
+  trap 'rm -rf "$temp"' EXIT
+  if [ "$1" = agh-synergy-enable ]; then
+    case "$dns_port" in ""|*[!0-9]*) exit 1 ;; esac
+    [ ! -e "$SYNERGY_BACKUP" ] || exit 1
+    if [ -n "${prefetched:-}" ]; then
+      mv "$prefetched" "$temp/info" || exit 1
+    else
+      agh_local_api dns_info "$temp/info" || exit 1
+    fi
+    awk -v target="127.0.0.1:$dns_port" '
+      function entries(key,tag,    pattern,items,n,i,vals) {
+        pattern="\"" key "\":\\[[^]]*\\]"
+        if (!match($0,pattern)) exit 1
+        items=substr($0,RSTART+length(key)+4,RLENGTH-length(key)-5)
+        if (items=="") return 0
+        n=split(items,vals,",")
+        for (i=1;i<=n;i++) {
+          if (vals[i] !~ /^"[A-Za-z0-9_:.\/?=%+~-]+"$/) exit 1
+          v=substr(vals[i],2,length(vals[i])-2)
+          if (v==target) exit 1
+          print tag "=" v
+        }
+        return n
+      }
+      NR!=1 {exit 1}
+      {
+        if (!match($0,/"upstream_mode":"[a-z_]+"/)) exit 1
+        print "mode=" substr($0,RSTART+17,RLENGTH-18)
+        if (!match($0,/"cache_ttl_min":[0-9]+/)) exit 1
+        print "cache_ttl_min=" substr($0,RSTART+16,RLENGTH-16)
+        if (!entries("upstream_dns","upstream")) exit 1
+        entries("fallback_dns","fallback")
+      }' "$temp/info" > "$temp/save" || exit 1
+    [ -s "$temp/save" ] && mv "$temp/save" "$SYNERGY_BACKUP" || exit 1
+    printf '{"upstream_dns":["127.0.0.1:%s"],"fallback_dns":[],"cache_ttl_min":0}' "$dns_port" > "$temp/body" || exit 1
+  else
+    awk '
+      /^mode=[a-z_]+$/ {mode=substr($0,6);next}
+      /^cache_ttl_min=[0-9]+$/ {ttl=substr($0,15);next}
+      /^upstream=[A-Za-z0-9_:.\/?=%+~-]+$/ {up=up (up?",":"") "\"" substr($0,10) "\"";next}
+      /^fallback=[A-Za-z0-9_:.\/?=%+~-]+$/ {fb=fb (fb?",":"") "\"" substr($0,10) "\"";next}
+      {bad=1}
+      END {
+        if (bad || !up || !mode || ttl=="") exit 1
+        printf "{\"upstream_dns\":[%s],\"fallback_dns\":[%s],\"upstream_mode\":\"%s\",\"cache_ttl_min\":%s}", up,fb,mode,ttl
+      }' "$SYNERGY_BACKUP" > "$temp/body" || exit 1
+  fi
+  agh_local_api dns_config /dev/null "$temp/body" || exit 1
+  echo '{}' > "$temp/body"
+  agh_local_api cache_clear /dev/null "$temp/body" || :
+  [ "$1" = agh-synergy-enable ] || rm -f "$SYNERGY_BACKUP"
+)
+
+synergy_call() {
+  fast_synergy "$@" || helper_call "$@"
+}
+
 apply_dns_mode() {
   load_box_config
   if is_agh_running; then
     ensure_agh_dns_exempt_mihomo
     [ "${1:-}" = clean ] || remove_standalone_dns_rules
-    if helper_call agh-synergy-enable "$AGH_CONFIG" "$SYNERGY_BACKUP" "$dns_port" >> "$LOG_FILE" 2>&1; then
+    if synergy_call agh-synergy-enable "$AGH_CONFIG" "$SYNERGY_BACKUP" "$dns_port" >> "$LOG_FILE" 2>&1; then
       echo "active" > "$SYNERGY_FILE"
       log "AGH + Mihomo DNS synergy active (AGH -> 127.0.0.1:$dns_port)"
       return 0
@@ -557,7 +699,7 @@ apply_dns_mode() {
 
 remove_dns_synergy() {
   if [ -f "$SYNERGY_BACKUP" ]; then
-    if helper_call agh-synergy-disable "$AGH_CONFIG" "$SYNERGY_BACKUP" >> "$LOG_FILE" 2>&1; then
+    if synergy_call agh-synergy-disable "$AGH_CONFIG" "$SYNERGY_BACKUP" >> "$LOG_FILE" 2>&1; then
       log "AGH original upstream DNS restored"
     else
       log "warning: failed to restore AGH upstream DNS from backup"
@@ -567,21 +709,41 @@ remove_dns_synergy() {
 }
 
 tun_forward_disable() {
-  "$SYS_IP" rule del pref 5000 2>/dev/null || :
-  "$SYS_IP" rule del pref 5010 2>/dev/null || :
-  "$SYS_IP" rule del pref 5020 2>/dev/null || :
-  "$SYS_IP" rule del pref 5030 2>/dev/null || :
-  "$SYS_IP" rule del pref 5040 2>/dev/null || :
-  "$SYS_IP" rule del pref 5050 2>/dev/null || :
-  "$SYS_IP" rule del pref 6000 2>/dev/null || :
-  "$SYS_IP" rule del pref 7000 2>/dev/null || :
-  "$SYS_IP" rule del pref 8000 2>/dev/null || :
-  "$SYS_IP" rule del pref 8990 2>/dev/null || :
+  if "$SYS_IP" -force -batch - </dev/null >/dev/null 2>&1; then
+    tun_batch=1
+    "$SYS_IP" -force -batch - 2>/dev/null <<EOF || :
+rule del pref 5000
+rule del pref 5010
+rule del pref 5020
+rule del pref 5030
+rule del pref 5040
+rule del pref 5050
+rule del pref 6000
+rule del pref 7000
+rule del pref 8000
+rule del pref 8990
+EOF
+  else
+    tun_batch=0
+    local priority
+    for priority in 5000 5010 5020 5030 5040 5050 6000 7000 8000 8990; do
+      "$SYS_IP" rule del pref "$priority" 2>/dev/null || :
+    done
+  fi
   "$SYS_IP" -6 rule del pref 8990 2>/dev/null || :
   while "$IPTABLES" -w 5 -D FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null; do :; done
   while "$IPTABLES" -w 5 -D FORWARD -i "$tun_device" -j ACCEPT 2>/dev/null; do :; done
   while "$IP6TABLES" -w 5 -D FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null; do :; done
   while "$IP6TABLES" -w 5 -D FORWARD -i "$tun_device" -j ACCEPT 2>/dev/null; do :; done
+}
+
+tun_rules() {
+  if [ "${tun_batch:-0}" = 1 ]; then
+    "$SYS_IP" -force -batch - 2>/dev/null || :
+  else
+    local line
+    while IFS= read -r line; do "$SYS_IP" $line 2>/dev/null || :; done
+  fi
 }
 
 tun_forward_enable() {
@@ -601,15 +763,18 @@ tun_forward_enable() {
   echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || :
   echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || :
   echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || :
-  "$SYS_IP" rule add iif lo goto 6000 pref 5000 2>/dev/null || :
-  "$SYS_IP" rule add iif "$tun_device" lookup main suppress_prefixlength 0 pref 5010 2>/dev/null || :
-  "$SYS_IP" rule add iif "$tun_device" goto 6000 pref 5020 2>/dev/null || :
-  "$SYS_IP" rule add from 10.0.0.0/8 lookup "$TABLE_ID" pref 5030 2>/dev/null || :
-  "$SYS_IP" rule add from 172.16.0.0/12 lookup "$TABLE_ID" pref 5040 2>/dev/null || :
-  "$SYS_IP" rule add from 192.168.0.0/16 lookup "$TABLE_ID" pref 5050 2>/dev/null || :
-  "$SYS_IP" rule add nop pref 6000 2>/dev/null || :
-  "$SYS_IP" rule add lookup main pref 7000 2>/dev/null || :
-  "$SYS_IP" rule add from all iif "$tun_device" lookup main suppress_prefixlength 0 pref 8000 2>/dev/null || :
+  case "$tun_device" in ""|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+  tun_rules <<EOF
+rule add iif lo goto 6000 pref 5000
+rule add iif $tun_device lookup main suppress_prefixlength 0 pref 5010
+rule add iif $tun_device goto 6000 pref 5020
+rule add from 10.0.0.0/8 lookup $TABLE_ID pref 5030
+rule add from 172.16.0.0/12 lookup $TABLE_ID pref 5040
+rule add from 192.168.0.0/16 lookup $TABLE_ID pref 5050
+rule add nop pref 6000
+rule add lookup main pref 7000
+rule add from all iif $tun_device lookup main suppress_prefixlength 0 pref 8000
+EOF
   "$IPTABLES" -w 5 -I FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null || :
   "$IPTABLES" -w 5 -I FORWARD -i "$tun_device" -j ACCEPT 2>/dev/null || :
   "$IP6TABLES" -w 5 -I FORWARD -o "$tun_device" -j ACCEPT 2>/dev/null || :
@@ -636,28 +801,19 @@ destroy_proxy_rules() {
   rm -f "$METHOD_FILE"
 }
 
-start_tproxy_family() {
-  local family=$1 tool ipcmd subnets local_chain localhost icmp_p uids uid subnet ap
-  if [ "$family" = "6" ]; then
-    tool=$IP6TABLES
-    ipcmd="$SYS_IP -6"
-    subnets=$INTRANET_V6
-    local_chain=AGH_PROXY_LOCAL6
-    localhost="::1"
-    icmp_p="ipv6-icmp"
-  else
-    tool=$IPTABLES
-    ipcmd="$SYS_IP"
-    subnets=$INTRANET_V4
-    local_chain=AGH_PROXY_LOCAL4
-    localhost="127.0.0.1"
-    icmp_p="icmp"
-  fi
-  table_available "$tool" mangle || return 1
+# Use one no-flush mangle transaction per family. These arguments are
+# constants, kernel addresses or numeric UIDs, never raw subscription data.
+emit_mangle() {
+  shift 4
+  case "$1" in
+    -N) printf ':%s - [0:0]\n' "$2" ;;
+    -F) : ;;
+    *) printf '%s\n' "$*" ;;
+  esac
+}
 
-  $ipcmd rule add fwmark "$MARK_ID" table "$TABLE_ID" pref "$TABLE_ID" || return 1
-  $ipcmd route add local default dev lo table "$TABLE_ID" || return 1
-
+write_tproxy_rules() {
+  local tool=$1
   "$tool" -w 5 -t mangle -N "$local_chain" 2>/dev/null || :
   "$tool" -w 5 -t mangle -F "$local_chain"
 
@@ -736,6 +892,41 @@ start_tproxy_family() {
   "$tool" -w 5 -t mangle -A AGH_PROXY_DIVERT -j MARK --set-xmark "$MARK_ID"
   "$tool" -w 5 -t mangle -A AGH_PROXY_DIVERT -j ACCEPT
   "$tool" -w 5 -t mangle -I PREROUTING -p tcp -m socket -j AGH_PROXY_DIVERT || :
+
+  return 0
+}
+
+start_tproxy_family() {
+  local family=$1 tool ipcmd subnets local_chain localhost icmp_p uids uid subnet ap
+  if [ "$family" = "6" ]; then
+    tool=$IP6TABLES
+    ipcmd="$SYS_IP -6"
+    subnets=$INTRANET_V6
+    local_chain=AGH_PROXY_LOCAL6
+    localhost="::1"
+    icmp_p="ipv6-icmp"
+  else
+    tool=$IPTABLES
+    ipcmd="$SYS_IP"
+    subnets=$INTRANET_V4
+    local_chain=AGH_PROXY_LOCAL4
+    localhost="127.0.0.1"
+    icmp_p="icmp"
+  fi
+  table_available "$tool" mangle || return 1
+
+  $ipcmd rule add fwmark "$MARK_ID" table "$TABLE_ID" pref "$TABLE_ID" || return 1
+  $ipcmd route add local default dev lo table "$TABLE_ID" || return 1
+
+  local restore="$tool-restore"
+  if command -v "$restore" >/dev/null 2>&1 && {
+    echo '*mangle'
+    write_tproxy_rules emit_mangle && echo COMMIT
+  } | "$restore" -w 2 --noflush >/dev/null 2>&1; then
+    :
+  else
+    write_tproxy_rules "$tool" || return 1
+  fi
 
   if table_available "$tool" filter; then
     "$tool" -w 5 -t filter -N AGH_PROXY_INPUT 2>/dev/null || :
@@ -933,17 +1124,58 @@ usage_history() {
 }
 
 cmd_start() {
+  local begin core_ready rules_ready done_at rest prefetched= fetch_pid= dns_pid= usage_pid= api_port=
+  read -r begin rest < /proc/uptime || :
   ensure_proxy_dir || { echo "failed: 无法初始化代理目录"; return 1; }
   load_box_config
-  start_mihomo || return 1
+  # Overlap read-only DNS discovery with core initialization. Never update
+  # upstreams before the control socket is ready and the DNS exemption exists.
+  if [ ! -f "$SYNERGY_BACKUP" ] && [ -x /system/bin/curl ]; then
+    prefetched=$(mktemp "$RUN_DIR/info.XXXXXX") || prefetched=
+    if [ -n "$prefetched" ]; then
+      (is_agh_running && local_api_port && agh_local_api dns_info "$prefetched" "") &
+      fetch_pid=$!
+    fi
+  fi
+  if ! start_mihomo; then
+    if [ -n "$fetch_pid" ]; then wait "$fetch_pid" || :; rm -f "$prefetched"; fi
+    return 1
+  fi
+  read -r core_ready rest < /proc/uptime || :
+  sample_usage force &
+  usage_pid=$!
+  if [ -n "$fetch_pid" ] && wait "$fetch_pid"; then
+    (
+      is_agh_running || exit 1
+      ensure_agh_dns_exempt_mihomo
+      fast_synergy agh-synergy-enable
+    ) >> "$LOG_FILE" 2>&1 &
+    dns_pid=$!
+  fi
   if ! enable_proxy_rules; then
+    if [ -n "$dns_pid" ]; then wait "$dns_pid" || :; remove_dns_synergy; fi
+    [ -z "$prefetched" ] || rm -f "$prefetched"
+    wait "$usage_pid" || :
     stop_mihomo || return 1
     echo "failed: 代理防火墙规则安装失败，已安全回滚"
     return 1
   fi
-  apply_dns_mode clean
+  read -r rules_ready rest < /proc/uptime || :
+  if [ -n "$dns_pid" ] && wait "$dns_pid"; then
+    echo active > "$SYNERGY_FILE"
+  else
+    [ -z "$prefetched" ] || rm -f "$prefetched"
+    prefetched=
+    apply_dns_mode clean
+  fi
   : > "$DESIRED_FILE"
-  sample_usage force
+  wait "$usage_pid" || :
+  read -r done_at rest < /proc/uptime || :
+  if [ -n "$done_at" ]; then
+    awk -v a="$begin" -v b="$core_ready" -v c="$rules_ready" -v d="$done_at" '
+      BEGIN {printf "[proxy] start ms: core=%.0f rules=%.0f remaining=%.0f total=%.0f\n", (b-a)*1000, (c-b)*1000, (d-c)*1000, (d-a)*1000}
+    ' >> "$LOG_FILE" 2>/dev/null || :
+  fi
   echo "running"
   return 0
 }
@@ -962,13 +1194,15 @@ cmd_stop() {
 }
 
 cmd_reload() {
+  local selector_validated=0
   ensure_proxy_dir || { echo "failed: 代理目录不可用"; return 1; }
   load_box_config
   if ! is_mihomo_running; then
     echo "stopped"
     return 0
   fi
-  if ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
+  prepare_selection || return 1
+  if [ "$selector_validated" != 1 ] && ! agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1; then
     local reason
     reason=$("$AGHLOG_BIN" --tail "$RUN_DIR/check.log" 2>/dev/null | tail -n 5 | tr '\r\n' ' ' | cut -c1-220)
     echo "failed: 配置校验失败（$reason）"
@@ -1187,7 +1421,7 @@ cmd_on_agh_start() {
 
 cmd_on_agh_stop() {
   if [ -f "$SYNERGY_BACKUP" ]; then
-    helper_call agh-synergy-disable "$AGH_CONFIG" "$SYNERGY_BACKUP" >> "$LOG_FILE" 2>&1 || :
+    synergy_call agh-synergy-disable "$AGH_CONFIG" "$SYNERGY_BACKUP" >> "$LOG_FILE" 2>&1 || :
   fi
   if [ -f "$DESIRED_FILE" ] && is_mihomo_running; then
     load_box_config

@@ -87,6 +87,7 @@ data class ProxyRuntimeSnapshot(
     val groups: List<ProxyGroupInfo>,
     val nodes: Map<String, ProxyNodeInfo>,
     val providers: List<ProxyProviderInfo>,
+    val automaticNode: String? = null,
 )
 
 /**
@@ -96,6 +97,7 @@ data class ProxyRuntimeSnapshot(
  */
 object ClashApiClient {
     const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
+    const val AUTO = "自动选择"
     private const val MANUAL = "手动节点"
 
     private fun encodeSegment(value: String): String =
@@ -195,7 +197,10 @@ object ClashApiClient {
             }
             providers.sortBy { it.name }
         }
-        return ProxyRuntimeSnapshot(mode = mode, groups = groups, nodes = nodes, providers = providers)
+        val automatic = rawProxies.optJSONObject(AUTO)?.takeIf {
+            it.optString("type").equals("URLTest", ignoreCase = true) && groups.any { group -> AUTO in group.all }
+        }?.optString("now")
+        return ProxyRuntimeSnapshot(mode, groups, nodes, providers, automatic)
     }
 
     fun selectProxy(group: String, node: String) {
@@ -203,11 +208,16 @@ object ClashApiClient {
         if (groupNow(group) != node) throw IOException("节点切换未生效，请刷新节点列表")
     }
 
-    fun testNodeDelay(node: String, testUrl: String = DEFAULT_TEST_URL, timeoutMs: Int = 5000): Int {
-        val path = "/proxies/" + encodeSegment(node) +
-            "/delay?timeout=$timeoutMs&url=" + URLEncoder.encode(testUrl, "UTF-8")
-        return runCatching { requestJson("GET", path).optInt("delay", -2) }
-            .getOrElse { if (it.message?.contains("HTTP 504") == true) -1 else -2 }
+    fun testNodeDelay(node: String, provider: String?, testUrl: String = DEFAULT_TEST_URL, timeoutMs: Int = 5000): Int {
+        val query = "?timeout=$timeoutMs&url=" + URLEncoder.encode(testUrl, "UTF-8")
+        val target = encodeSegment(node)
+        // A provider member need not exist in the global /proxies map.
+        val path = if (provider != null) {
+            "/providers/proxies/" + encodeSegment(provider) + "/$target/healthcheck"
+        } else "/proxies/$target/delay"
+        val ms = requestJson("GET", path + query).optInt("delay", 0)
+        if (ms <= 0) throw IOException("节点未返回有效延迟")
+        return ms
     }
 
     fun testGroupDelay(group: String, testUrl: String = DEFAULT_TEST_URL, timeoutMs: Int = 5000): Map<String, Int> {
