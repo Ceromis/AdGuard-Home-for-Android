@@ -44,6 +44,7 @@ Thumbs.db
 module/system/bin/aghbridge
 module/system/bin/aghuid
 module/system/bin/aghlog
+module/system/bin/aghquery
 module/system/etc/agh-resolver.jar
 module/system/etc/agh-tun-verify.jar
 native/_bridge_token.h

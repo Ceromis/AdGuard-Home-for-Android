@@ -133,13 +133,21 @@ if [ "$MODDIR" != "$DATA_DIR/work/live" ]; then
 fi
 mkdir -p "$DATA_DIR" "$DATA_DIR/work" "$DATA_DIR/work/data/filters" "$DATA_DIR/logs"
 chmod 700 "$DATA_DIR" "$DATA_DIR/work" "$DATA_DIR/work/data" "$DATA_DIR/work/data/filters"
-chmod 755 "$AGH_BIN" "$CTL" "$BRIDGE" "$PROXY_CTL" "$MODDIR/system/bin/aghappclean"
+chmod 755 "$AGH_BIN" "$MODDIR/system/bin/aghquery" "$CTL" "$BRIDGE" "$PROXY_CTL" "$MODDIR/system/bin/aghappclean"
 
 # ==============================================================================
 # 日志管理函数
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
+# Only the AGH query log pair is eligible. Never trim stats.db or filter files.
+maintain_query_history() {
+  if [ -f "$DATA_DIR/work/data/querylog.json" ] || [ -f "$DATA_DIR/work/data/querylog.json.1" ]; then
+    "$MODDIR/system/bin/aghquery" "$DATA_DIR/work" 8>&- >> "$DATA_DIR/logs/service.log" 2>&1 ||
+      echo "query history maintenance deferred: check file permissions or concurrent writes" >> "$DATA_DIR/logs/service.log"
+  fi
+}
+
 # One metadata pass for all files, including pre-upgrade open logs.
 trim_logs() {
   "$MODDIR/system/bin/aghlog" --trim "$DATA_DIR"/logs/*.log 8>&- || :
@@ -178,6 +186,7 @@ watch_proxy_state() {
 # ==============================================================================
 
 # 启动时裁剪一次日志
+maintain_query_history
 trim_logs
 
 # 记录监督器启动
@@ -428,6 +437,7 @@ sync_ticks=0               # 同步计数器（每 2 个 tick 执行一次 sync�
 while :; do
   guard_supervisor
   log_ticks=$((log_ticks+1))
+  if [ "$((log_ticks % 12))" -eq 0 ]; then maintain_query_history; fi
   if [ "$log_ticks" -ge 60 ]; then trim_logs; log_ticks=0; fi
   # 确保控制桥始终运行
   start_bridge || echo "$(portable_date '+%Y-%m-%d %H:%M:%S') control bridge restart failed" >> "$DATA_DIR/logs/service.log"

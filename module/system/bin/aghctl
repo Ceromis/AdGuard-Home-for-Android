@@ -1475,9 +1475,16 @@ migrate_config() {
   [ -s "$CONFIG" ] || return 2
   local temp=$CONFIG.migrate
   awk '
-    /^[^ ]/ {
+    function finish_querylog() {
+      if (section != "querylog") return
+      if (!seen_disk) print "  file_enabled: false"
+      if (!seen_memory) print "  size_memory: 1000"
+    }
+    /^[^[:space:]#]/ {
+      finish_querylog()
       if ($0 ~ /^http:/) section = "http"
       else if ($0 ~ /^dns:/) section = "dns"
+      else if ($0 ~ /^querylog:[[:space:]]*(#.*)?$/) section = "querylog"
       else if ($0 ~ /^(filters|whitelist_filters):/) section = "filters"
       else section = ""
     }
@@ -1495,11 +1502,24 @@ migrate_config() {
                              $0 == "    url: https://ghfast.top/raw.githubusercontent.com/8680/GOODBYEADS/master/data/rules/allow.txt") {
       sub("ghfast[.]top/", "")
     }
+    # Query history has a separate on-disk writer, independent of stderr.
+    # Leave querylog.enabled, disabled buffers and statistics untouched.
+    section == "querylog" && /^  file_enabled:/ {
+      seen_disk=1
+      if (tolower($2) == "true") sub(/[Tt][Rr][Uu][Ee]/, "false")
+    }
+    section == "querylog" && /^  size_memory:/ {
+      seen_memory=1
+    }
+    section == "querylog" && /^  size_memory:[[:space:]]*[0-9]+([[:space:]]|$)/ && $2+0>1000 {
+      sub(/[0-9]+/, "1000")
+    }
     section == "dns" && /^  port:/ { $0 = "  port: 5353" }
     $0 == "  - '\''||z23r562938.iask.in^$importa'\''" { $0 = "  - '\''||z23r562938.iask.in^$important'\''" }
     $0 == "  - '\''||sentry.io^$importantnt'\''" { $0 = "  - '\''||sentry.io^$important'\''" }
     $0 == "  - '\''||tnc*-alisc*.zijieapi.com^$importat'\''" { $0 = "  - '\''||tnc*-alisc*.zijieapi.com^$important'\''" }
     { print }
+    END { finish_querylog() }
   ' "$CONFIG" > "$temp" || return 2
   if ! grep -q '^    - ::1$' "$temp"; then
     awk '{ print; if ($0 == "    - 127.0.0.1") print "    - ::1" }' "$temp" > "$temp.ipv6" || return 2

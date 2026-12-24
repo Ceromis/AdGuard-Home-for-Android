@@ -76,6 +76,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "Native control bridge build failed with exit code $LASTEXITCODE."
 }
 
+& $clang -Oz -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -s -o (Join-Path $projectRoot 'module/system/bin/aghquery') (Join-Path $projectRoot 'native/aghquery.c')
+if ($LASTEXITCODE -ne 0) { throw 'Query log maintenance helper build failed' }
+
 & $clang -Oz -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -s -o (Join-Path $projectRoot 'module/system/bin/aghlog') (Join-Path $projectRoot 'native/aghlog.c')
 if ($LASTEXITCODE -ne 0) { throw 'Log helper build failed' }
 

@@ -295,7 +295,7 @@ IFW 会影响本项目目标过滤策略，因此模块采用明确的备份、�
 | `/data/adb/agh/proxy-compat` | 代理路径、订阅、备份、文件状态和运行标记 |
 | `/data/adb/agh/ifw-backup` | 首次安装前的 IFW 快照 |
 
-AdGuard Home 和 Mihomo 的标准输出与错误输出按进程限流，每分钟最多写入 32 KiB 及一条限流提示。Mihomo 1.0.2 自带日志限流组件。查询代理控制日志和核心日志时，每份最多读取末尾 24 KiB，再分别显示最近 60 行和 80 行。单文件将超过 512 KiB 时原地保留末尾 256 KiB。监督器启动时及正常运行期间约每 5 分钟检查其他模块日志。导出只读取每文件最后 512 KiB。DNS 查询记录和代理流量历史独立保存。升级后建议重启设备，让已运行的核心也使用新的日志限制。管理器导出日志时会将当前日志打包为：
+AdGuard Home 和 Mihomo 的标准输出与错误输出按进程限流，每分钟最多写入 32 KiB 及一条限流提示。Mihomo 1.0.2 自带日志限流组件。查询代理控制日志和核心日志时，每份最多读取末尾 24 KiB，再分别显示最近 60 行和 80 行。单文件将超过 512 KiB 时原地保留末尾 256 KiB。监督器启动时及正常运行期间约每 5 分钟检查其他模块日志。导出只读取每文件最后 512 KiB。DNS 查询明细默认只在内存中保留最近 1,000 条，核心重启后不保留本次运行的新明细。24 小时统计和代理流量历史独立保存。启动时及正常运行期间约每分钟检查 `work/data/querylog.json` 和 `querylog.json.1`。单份超过 16 MiB 时只保留末尾 256 KiB 内的完整行。升级后重启核心可切换已有配置。升级后建议重启设备，让已运行的核心也使用新的日志限制。管理器导出日志时会将当前日志打包为：
 
 ```text
 /storage/emulated/0/Download/ADGlogs/ADGrizhi.zip
@@ -372,7 +372,7 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 .\build.ps1
 ```
 
-脚本会编译 `aghbridge`、`aghlog`、`aghuid` 和 `aghrun`，生成 `BuildConstants.java` 与独立的 `agh-resolver.jar`，再执行 `assemblePerformance` 和 `lintPerformance`。若需单独指定 Lint 使用的 JDK，可在构建前设置 `AGH_LINT_JAVA_HOME`。Lint 失败时脚本仍可能生成产物，请检查构建日志。
+脚本会编译 `aghbridge`、`aghlog`、`aghquery`、`aghuid` 和 `aghrun`，生成 `BuildConstants.java` 与独立的 `agh-resolver.jar`，再执行 `assemblePerformance` 和 `lintPerformance`。若需单独指定 Lint 使用的 JDK，可在构建前设置 `AGH_LINT_JAVA_HOME`。Lint 失败时脚本仍可能生成产物，请检查构建日志。
 
 | 文件 | 用途 |
 | --- | --- |
