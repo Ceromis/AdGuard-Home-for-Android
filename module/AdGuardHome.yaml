@@ -189,7 +189,7 @@ filtering:
   parental_cache_size: 1048576
   cache_time: 30
   filters_update_interval: 1
-  blocked_response_ttl: 30
+  blocked_response_ttl: 300
   filtering_enabled: true
   rewrites_enabled: true
   parental_enabled: false

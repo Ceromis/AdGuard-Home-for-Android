@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <arpa/inet.h>
 #include <poll.h>
 #include <string.h>
@@ -42,6 +43,9 @@ struct pending {
     uint16_t id;
     unsigned char original[2],question[260];
     int len,route;
+    unsigned uid;
+    unsigned char key[288];
+    int keylen;
     time_t until;
 };
 static struct pending jobs[128];
@@ -61,6 +65,70 @@ static unsigned socket_uid(FILE *udp,const struct sockaddr_in *client) {
         uid=owner;
     }
     return ferror(udp)?0:uid;
+}
+
+// The system resolver cache is shared across UIDs. Keep a small, separate
+// negative cache for the filtered route only. Never return a nonzero TTL.
+struct negative {
+    unsigned uid;
+    int keylen, size;
+    unsigned char key[288], reply[512];
+    time_t until;
+    ino_t inode;
+    struct timespec modified;
+};
+static struct negative negatives[64];
+static unsigned next_negative;
+static const char *config_path="/data/adb/agh/AdGuardHome.yaml";
+
+// Only ordinary A/AAAA requests, optionally with a plain EDNS OPT. Match
+// everything except the transaction ID, including question case and flags.
+static int simple_query(const unsigned char *b,int n,int end) {
+    if(n>288 || (word(b+end-4)!=1 && word(b+end-4)!=28) ||
+       word(b+2)!=256 || word(b+6) || word(b+8))return 0;
+    if(!word(b+10))return end==n;
+    return word(b+10)==1 && end+11==n && !b[end] && word(b+end+1)==41 &&
+        !word(b+end+5) && !word(b+end+7) && !word(b+end+9);
+}
+static struct negative *cached_negative(unsigned uid,const unsigned char *b,int n,time_t now) {
+    struct stat st;
+    for(unsigned i=0;i<64;i++){
+        struct negative *c=&negatives[i];
+        if(c->until<=now || c->uid!=uid || c->keylen!=n || memcmp(c->key,b+2,n-2))continue;
+        if(stat(config_path,&st) || st.st_ino!=c->inode ||
+           st.st_mtim.tv_sec!=c->modified.tv_sec || st.st_mtim.tv_nsec!=c->modified.tv_nsec){
+            c->until=0;
+            return NULL;
+        }
+        memcpy(c->reply,b,2);
+        return c;
+    }
+    return NULL;
+}
+// Identify only AGH's synthetic negative SOA. Do not cache real upstream
+// failures, non-existent domains, EDNS options or responses containing IPs.
+static unsigned blocked_lifetime(unsigned char *b,int n,int end) {
+    static const char marker[]="\031fake-for-negative-caching\007adguard";
+    if(n>512 || word(b+2)!=0x8183 || word(b+6) || word(b+8)!=1)return 0;
+    int p=skip_name(b,n,end,1);
+    if(p<0 || p+10>n || word(b+p)!=6 || word(b+p+2)!=1)return 0;
+    int len=word(b+p+8),tail=p+10+len;
+    if(tail>n || len<(int)sizeof(marker)+20 || memcmp(b+p+10,marker,sizeof(marker)-1))return 0;
+    if(word(b+10) && (word(b+10)!=1 || tail+11!=n || b[tail] ||
+       word(b+tail+1)!=41 || word(b+tail+9)))return 0;
+    unsigned ttl=(word(b+p+4)<<16)|word(b+p+6);
+    unsigned minimum=(word(b+tail-4)<<16)|word(b+tail-2);
+    if(minimum<ttl)ttl=minimum;
+    return ttl>30?30:ttl;
+}
+static void remember_negative(struct pending *job,unsigned char *b,int n,time_t until) {
+    struct stat st;
+    if(stat(config_path,&st))return;
+    struct negative *c=&negatives[next_negative++%64];
+    c->uid=job->uid;c->until=until;c->keylen=job->keylen;c->size=n;
+    c->inode=st.st_ino;c->modified=st.st_mtim;
+    memcpy(c->key,job->key,job->keylen-2);
+    memcpy(c->reply,b,n);
 }
 
 struct rule {unsigned uid; uint64_t hits;};
@@ -127,11 +195,22 @@ static int relay(const char *ip,const char *path,int count,char **ids) {
                     for(;j<128;j++) if(j!=i && jobs[j].until>now.tv_sec && jobs[j].id==job->id) break;
                     if(j==128) break;
                 } while(1);
-                memcpy(b,&job->id,2);
                 unsigned uid=socket_uid(udp,&peer);
                 int idx=0;
                 while(idx<count && rules[idx].uid!=uid)idx++;
                 job->route=idx<count?2:1;
+                job->keylen=0;
+                if(job->route==1 && uid && simple_query(b,n,p+4)) {
+                    struct negative *hit=cached_negative(uid,b,n,now.tv_sec);
+                    if(hit) {
+                        sendto(server,hit->reply,hit->size,0,(void*)&peer,sizeof(peer));
+                        job->until=0;
+                        continue;
+                    }
+                    job->uid=uid;job->keylen=n;
+                    memcpy(job->key,b+2,n-2);
+                }
+                memcpy(b,&job->id,2);
                 if(send(fds[job->route].fd,b,n,0)!=n)job->until=0;
                 else if(idx<count) {
                     char value[24];
@@ -142,7 +221,9 @@ static int relay(const char *ip,const char *path,int count,char **ids) {
                 for(int i=0;i<128;i++) {
                     struct pending *job=&jobs[i];
                     if(job->route!=side || job->until<=now.tv_sec || memcmp(&job->id,b,2) || job->len!=len || memcmp(job->question,b+12,len)) continue;
+                    unsigned ttl=side==1 && job->keylen?blocked_lifetime(b,n,p+4):0;
                     if((side==2 || (b[3]&15)==3) && !expire(b,n,p+4)) break;
+                    if(ttl)remember_negative(job,b,n,now.tv_sec+ttl);
                     memcpy(b,job->original,2);
                     sendto(server,b,n,0,(void*)&job->client,sizeof(job->client));job->until=0;break;
                 }

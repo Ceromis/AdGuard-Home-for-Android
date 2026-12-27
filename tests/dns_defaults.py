@@ -15,11 +15,11 @@ old_dns="""  fallback_dns:
 """
 def replace_block(s,start,end,body):
     return s[:s.index(start)] + body + s[s.index(end,s.index(start)):]
-def migrate(s, verified=False, dns_only=False):
+def migrate(s, verified=False, dns_only=False, upgrade_ttl=False, skip_doh=False):
     with tempfile.TemporaryDirectory() as tmp:
         f=Path(tmp)/"live.yaml"
         f.write_text(s,encoding="utf8",newline="\n")
-        cmd=[awk, "-v", f"stock_prefix={int(verified)}", "-v", f"dns_only={int(dns_only)}", "-f", script, template, f, f]
+        cmd=[awk, "-v", f"upgrade_ttl={int(upgrade_ttl)}", "-v", f"skip_doh={int(skip_doh)}", "-v", f"stock_prefix={int(verified)}", "-v", f"dns_only={int(dns_only)}", "-f", script, template, f, f]
         return subprocess.check_output(cmd).decode("utf8").replace("\r\n","\n")
 
 
@@ -38,6 +38,12 @@ assert not blocked.intersection(r[2:] for r in allowed)
 assert "||sdkfp.jd.com^$important" in blocked
 assert "user_rules: []" in stock
 assert migrate(stock)==stock
+short=stock.replace("blocked_response_ttl: 300","blocked_response_ttl: 30")
+assert short!=stock and migrate(short, upgrade_ttl=True, skip_doh=True)==stock
+assert migrate(short)==short
+for personal in (short.replace("blocking_mode: nxdomain","blocking_mode: null_ip"),
+                 short.replace("blocked_response_ttl: 30","blocked_response_ttl: 15")):
+    assert migrate(personal, upgrade_ttl=True)==personal
 
 # Simulate the previous template without vendoring another copy of its 1,308 entries.
 prior=stock.replace("223.5.5.5/dns-query","1.12.12.12/dns-query").replace("223.6.6.6/dns-query","120.53.53.53/dns-query")

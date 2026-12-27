@@ -8,6 +8,7 @@ function scalar(s) {
 function inspect(s, template,    k,v) {
     if (s ~ /^[ \t]*(#.*)?$/) return
     if (s ~ /^[^ \t]/) {
+        filtering=(!template && s ~ /^filtering:[ \t]*$/)
         dns=(s ~ /^dns:[ \t]*$/)
         rules=(s ~ /^user_rules:[ \t]*$/)
         key=""
@@ -42,6 +43,8 @@ function inspect(s, template,    k,v) {
         if (++actual<=1308) item[FNR]=1
         return
     }
+    if (s ~ /^  blocking_mode: / && filtering) stock_mode=(scalar(substr(s,index(s,":")+1))=="nxdomain")
+    if (s == "  blocked_response_ttl: 30" && filtering) ttl_row=FNR
     if (!dns) return
     if (s ~ /^  [a-z_]+:/) {
         key=""
@@ -72,7 +75,7 @@ FNR==1 {
                current["fallback_dns"]==" https://101.226.4.6/dns-query https://218.30.118.6/dns-query https://123.125.81.6/dns-query")
         prior=" https://1.12.12.12/dns-query https://120.53.53.53/dns-query https://101.226.4.6/dns-query https://218.30.118.6/dns-query"
         standard=(current["upstream_dns"]==prior && (current["fallback_dns"]==prev || current["fallback_dns"]==defaults["fallback_dns"]))
-        migrate_dns=(!custom && (standard || beta7) && block["fallback_dns"]!="" && block["upstream_dns"]!="")
+        migrate_dns=(!skip_doh && !custom && (standard || beta7) && block["fallback_dns"]!="" && block["upstream_dns"]!="")
         if (!dns_only) for (k in seed) {
             if (at[k] && !(url[k] in known) && !(id[k] in used)) {
                 insert[at[k]]=k
@@ -83,6 +86,7 @@ FNR==1 {
     }
 }
 pass<3 { inspect($0, pass==1); next }
+upgrade_ttl && stock_mode && FNR==ttl_row {print "  blocked_response_ttl: 300";next}
 migrate_dns && (FNR in entry) {
     k=entry[FNR]
     if (current[k]!=defaults[k]) {

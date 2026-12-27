@@ -1393,7 +1393,11 @@ refresh_defaults_20261218() {
   local script=$MODDIR/system/etc/agh-defaults.awk check changed=1
   local dns_only=0
   [ "$(state_get defaults_ceromis_20261218)" != 1 ] || dns_only=1
-  [ "$dns_only" = 0 ] || [ "$(state_get defaults_doh_20261227)" != 1 ] || return 1
+  local upgrade_ttl=1 skip_doh=0
+  [ "$(state_get blocked_ttl_v1)" != 1 ] || upgrade_ttl=0
+  [ "$(state_get defaults_doh_20261227)" != 1 ] || skip_doh=1
+  if [ "$dns_only" = 1 ] && [ "$upgrade_ttl" = 0 ] && [ "$skip_doh" = 1 ]; then return 1; fi
+  if [ "$skip_doh" = 1 ]; then backup=$DATA_DIR/work/backups/AdGuardHome.yaml.pre-block-ttl.bak; fi
   [ -s "$script" ] && [ -s "$CONFIG" ] || return 2
   local digest stock_prefix=0
   # Only remove the original 1308 factory entries. Keep appended personal rules.
@@ -1410,7 +1414,7 @@ refresh_defaults_20261218() {
     ' "$CONFIG" | sha256sum 2>/dev/null)
     [ "${digest%% *}" = 4098c90e0d0929d811718a813b7cacd2527c06976f5b012deecd8e625b588d5e ] && stock_prefix=1
   fi
-  (umask 077; awk -v dns_only="$dns_only" -v stock_prefix="$stock_prefix" -f "$script" "$TEMPLATE_CONFIG" "$CONFIG" "$CONFIG" > "$candidate") ||
+  (umask 077; awk -v upgrade_ttl="$upgrade_ttl" -v skip_doh="$skip_doh" -v dns_only="$dns_only" -v stock_prefix="$stock_prefix" -f "$script" "$TEMPLATE_CONFIG" "$CONFIG" "$CONFIG" > "$candidate") ||
     { rm -f "$candidate"; return 2; }
   if ! cmp -s "$candidate" "$CONFIG"; then
     check=$(mktemp -d "$DATA_DIR/work/check-defaults.XXXXXX") || { rm -f "$candidate"; return 2; }
@@ -1432,6 +1436,7 @@ refresh_defaults_20261218() {
     rm -f "$candidate"
   fi
   [ "$dns_only" = 1 ] || state_set defaults_ceromis_20261218 1 || log "could not record defaults migration"
+  [ "$upgrade_ttl" = 0 ] || state_set blocked_ttl_v1 1 || log "could not record blocked TTL migration"
   # Never mark the temporary proxy upstream as a completed migration.
   if [ ! -f "$DATA_DIR/proxy/run/agh-dns-backup.conf" ]; then
     state_set defaults_doh_20261227 1 || log "could not record DoH migration"
