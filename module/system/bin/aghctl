@@ -286,6 +286,48 @@ resolver_call() {
   return "$rc"
 }
 
+# Clear only resolver caches. Never reconfigure DNS or restart the service.
+flush_dns_caches() {
+  local snapshot netid networks helper app pid rc=0
+  # Invalidate the per-UID negative cache, including ongoing replies.
+  if [ -s "$APP_RELAY.allow.pid" ]; then
+    read -r pid < "$APP_RELAY.allow.pid"
+    if agh_pid_matches "$pid" aghuid && [ "/proc/$pid/exe" -ef "$MODDIR/system/bin/aghuid" ]; then
+      kill -USR1 "$pid" 2>/dev/null || rc=1
+    else
+      rc=1
+    fi
+  fi
+  snapshot=$(mktemp "$DATA_DIR/work/cache-net.XXXXXX") || return 1
+  if connectivity_snapshot "$snapshot"; then netid=$(active_network_id "$snapshot"); fi
+  # VPN apps may use a different DNS network than the physical default.
+  # Include connected VPNs even when excluded from default-route selection.
+  networks=$(awk -v primary="$netid" '
+    BEGIN { if (primary ~ /^[1-9][0-9]*$/) ids[primary]=1 }
+    /NetworkAgentInfo/ && !/DISCONNECTED/ && (/ni\{VPN.*CONNECTED/ || /Transports: VPN/) {
+      if (match($0,/network\{[0-9]+\}/)) {
+        id=substr($0,RSTART+8,RLENGTH-9)
+        if (id ~ /^[1-9][0-9]*$/) ids[id]=1
+      }
+    }
+    END { for (id in ids) print id }
+  ' "$snapshot")
+  rm -f "$snapshot"
+  [ -n "$networks" ] || return 1
+  helper=$MODDIR/system/etc/agh-resolver.jar
+  app=/system/bin/app_process64
+  [ -x "$app" ] || app=/system/bin/app_process
+  for netid in $networks; do
+    if CLASSPATH="$helper" "$app" /system/bin com.adguardhome.android.DnsSetter "$netid" --flush 2>/dev/null |
+         grep -qx 'dnssetter: flushed'; then
+      continue
+    fi
+    ndc resolver flushnet "$netid" 2>/dev/null | grep -q '^200 ' || rc=1
+  done
+  am broadcast --async -a android.intent.action.CLEAR_DNS_CACHE >/dev/null 2>&1 || :
+  return "$rc"
+}
+
 connectivity_snapshot() {
   local target=$1
   [ -n "$target" ] || return 1
@@ -1977,7 +2019,7 @@ case "$1" in
 esac
 
 case "$1" in
-  plugin-install|plugin-remove|supervisor-start|apps-add|apps-remove|apps-get|start|stop|restart|rules|cleanup|recover|migrate|sync|resolver-sync|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
+  dns-flush|plugin-install|plugin-remove|supervisor-start|apps-add|apps-remove|apps-get|start|stop|restart|rules|cleanup|recover|migrate|sync|resolver-sync|filter-seed|proxy-enable|proxy-disable|proxy-sync|proxy-path-add|proxy-path-delete|proxy-subscription-set|proxy-subscription-apply|proxy-subscription-delete|logs-clean|logs-export|port-set)
     acquire_control_lock "$1" || { echo busy; exit 75; }
     app_migrate_list ;;
 esac
@@ -1985,6 +2027,7 @@ esac
 case "$1" in
   apps-get) app_status ;;
   apps-profiles) app_profiles ;;
+  dns-flush) flush_dns_caches && echo flushed || { echo flush-unavailable; exit 1; } ;;
   apps-add|apps-remove) app_edit "$1" "$2" ;;
   supervisor-start)
     if [ -f "$MODDIR/.agh-uninstalling" ] || [ ! -x "$AGH_BIN" ]; then exit 75; fi

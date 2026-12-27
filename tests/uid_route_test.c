@@ -67,6 +67,11 @@ int main(void) {
     request[end-3]=28;
     assert(!cached_negative(10123,request,end,110));
     request[end-3]=1;
+    jobs[0].keylen=end;
+    request_flush(SIGUSR1);
+    flush_pending();
+    assert(!jobs[0].keylen && !cached_negative(10123,request,end,110));
+    remember_negative(&job,denied,sizeof(denied),130);
     config_path="/dev/null";
     assert(!cached_negative(10123,request,end,111));
     puts("UID route and DNS answer checks passed");

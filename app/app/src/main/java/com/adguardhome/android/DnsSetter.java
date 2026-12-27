@@ -29,6 +29,31 @@ public final class DnsSetter {
         if (binder == null) throw new IllegalStateException("dnsresolver service is unavailable");
         System.out.println("dnssetter: binder acquired");
 
+        if (args.length == 2 && "--flush".equals(args[1])) {
+            if (netId <= 0) throw new IllegalArgumentException("Invalid network ID");
+            // Stable android.net.IDnsResolver AIDL: flushNetworkCache(int netId)
+            // is method 11. Some vendor Java proxies omit unused methods.
+            if (!"android.net.IDnsResolver".equals(binder.getInterfaceDescriptor())) {
+                throw new IllegalStateException("Unexpected resolver service");
+            }
+            Parcel input = Parcel.obtain();
+            Parcel output = Parcel.obtain();
+            try {
+                input.writeInterfaceToken("android.net.IDnsResolver");
+                input.writeInt(netId);
+                if (!binder.transact(IBinder.FIRST_CALL_TRANSACTION + 10, input, output, 0)
+                        || output.dataAvail() < 4) {
+                    throw new UnsupportedOperationException("No network cache API");
+                }
+                output.readException();
+                System.out.println("dnssetter: flushed");
+            } finally {
+                input.recycle();
+                output.recycle();
+            }
+            return;
+        }
+
         Parcel request = Parcel.obtain();
         Parcel response = Parcel.obtain();
         request.writeInterfaceToken("android.net.IDnsResolver");

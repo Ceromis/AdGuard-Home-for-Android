@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <signal.h>
 
 static unsigned word(const unsigned char *b) { return b[0]*256u+b[1]; }
 static int skip_name(unsigned char *b,int n,int pos,int compression) {
@@ -79,6 +80,14 @@ struct negative {
 };
 static struct negative negatives[64];
 static unsigned next_negative;
+static volatile sig_atomic_t flush_requested;
+static void request_flush(int sig) { (void)sig; flush_requested=1; }
+static void flush_pending(void) {
+    if(!flush_requested)return;
+    flush_requested=0;
+    memset(negatives,0,sizeof(negatives));
+    for(unsigned i=0;i<128;i++)jobs[i].keylen=0;
+}
 static const char *config_path="/data/adb/agh/AdGuardHome.yaml";
 
 // Only ordinary A/AAAA requests, optionally with a plain EDNS OPT. Match
@@ -135,6 +144,7 @@ struct rule {unsigned uid; uint64_t hits;};
 enum { ROW=39 };
 static int relay(const char *ip,const char *path,int count,char **ids) {
     if(count<1 || count>65536)return 2;
+    if(signal(SIGUSR1,request_flush)==SIG_ERR)return 1;
     struct rule *rules=calloc(count,sizeof(*rules));
     if(!rules)return 1;
     FILE *udp=fopen("/proc/net/udp","re");
@@ -176,6 +186,7 @@ static int relay(const char *ip,const char *path,int count,char **ids) {
             size=sizeof(peer);
             int n=recvfrom(fds[side].fd,b,sizeof(b),MSG_DONTWAIT|MSG_TRUNC,(void*)&peer,&size);
             if(n<17 || n>(int)sizeof(b) || word(b+4)!=1 || (b[2]>>7)!=(side!=0) || (b[2]&0x78)) continue;
+            flush_pending();
             int p=skip_name(b,n,12,0);
             if(p<0 || p+4>n || p>267 || word(b+p+2)!=1) continue;
             int len=p+4-12;

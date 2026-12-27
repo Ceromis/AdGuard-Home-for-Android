@@ -154,7 +154,7 @@ public final class ModuleControlClient {
     }
 
     private boolean isAllowedAction(String action) {
-        return "apps-add".equals(action) || "apps-remove".equals(action) || "apps-get".equals(action) || "apps-profiles".equals(action)
+        return "dns-flush".equals(action) || "apps-add".equals(action) || "apps-remove".equals(action) || "apps-get".equals(action) || "apps-profiles".equals(action)
                 || "start".equals(action) || "stop".equals(action) || "restart".equals(action)
                 || "status".equals(action) || "rules".equals(action) || "recover".equals(action)
                 || "filter-seed".equals(action)

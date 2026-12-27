@@ -47,4 +47,31 @@ migrate_config || exit 5
 [ "$(grep -c ghfast.top "$CONFIG")" = 1 ]
 [ "$(grep -c 'url: https://raw.githubusercontent.com/8680/' "$CONFIG")" = 2 ]
 if migrate_config; then exit 6; fi
+# Only active network IDs go to the cache helper. Simulate a connected
+# VPN, a duplicate snapshot entry, a disconnected VPN and a partial failure.
+sed -n '/^flush_dns_caches() {/,/^}/p' aghctl |
+  sed 's|/system/bin/app_process64|fake_flush|g;s|/system/bin/app_process|fake_flush|g' > flush-check
+. ./flush-check
+DATA_DIR=$PWD/mock
+APP_RELAY=$DATA_DIR/no-relay
+mkdir -p "$DATA_DIR/work"
+active_network_id() { echo 207; }
+connectivity_snapshot() {
+    printf '%s\n' 'NetworkAgentInfo{network{209} ni{VPN[] CONNECTED' \
+      'NetworkAgentInfo{network{209} ni{VPN[] CONNECTED' \
+      'NetworkAgentInfo{network{208} ni{VPN[] DISCONNECTED' > "$1"
+}
+fake_flush() {
+    [ "$4" = --flush ] || exit 8
+    echo "$3" >> flushed
+    [ "$3" != "$fail" ] && echo 'dnssetter: flushed'
+}
+ndc() { echo '500 0 Command not recognized'; }
+am() { :; }
+fail=0
+: > flushed
+flush_dns_caches || exit 9
+[ "$(sort -n flushed | tr '\n' ' ')" = '207 209 ' ] || exit 10
+fail=209
+if flush_dns_caches; then exit 11; fi
 echo PASS

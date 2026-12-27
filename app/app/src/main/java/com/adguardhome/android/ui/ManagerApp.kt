@@ -201,6 +201,19 @@ private fun requireControlSuccess(result: ModuleControlClient.Result): ModuleCon
     throw IOException(result.output.trim().ifBlank { "模块控制失败，状态码 ${result.code}" })
 }
 
+// Called on Dispatchers.IO after the core has accepted the new rules.
+// A cache failure must not roll back or misreport a successful save.
+private fun flushDnsCaches(api: ApiClient): Boolean {
+    val core = runCatching { api.post("/control/cache_clear", JSONObject()) }.isSuccess
+    val system = runCatching {
+        requireControlSuccess(ModuleControlClient().execute("dns-flush")).output.trim() == "flushed"
+    }.getOrDefault(false)
+    return core && system
+}
+
+private fun ruleSavedMessage(message: String, flushed: Boolean) =
+    if (flushed) message else "$message，部分 DNS 缓存未刷新"
+
 private enum class MainPage(val label: String, val icon: ImageVector) {
     HOME("概览", Icons.Rounded.Home), LOG("查询", Icons.Rounded.ListAlt),
     FILTERS("过滤", Icons.Rounded.FilterAlt), PROXY("代理", Icons.Rounded.NearMe),
@@ -1099,13 +1112,13 @@ private fun QueryLogPage(active: Boolean) {
                 if (updated != current) {
                     api.post("/control/filtering/set_rules", JSONObject().put("rules", JSONArray(updated)))
                 }
-                updated
+                updated to flushDnsCaches(api)
             }
         }
-        result.onSuccess {
-            userRules = withContext(Dispatchers.Default) { it.mapTo(HashSet()) { rule -> rule.trim().lowercase() } }
+        result.onSuccess { (saved, flushed) ->
+            userRules = withContext(Dispatchers.Default) { saved.mapTo(HashSet()) { rule -> rule.trim().lowercase() } }
             error = null
-            Toast.makeText(context, success, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, ruleSavedMessage(success, flushed), Toast.LENGTH_SHORT).show()
         }.onFailure { error = friendlyError(it) }
         savingRule = false
     }
@@ -1967,7 +1980,7 @@ private fun SettingsPage(openPlugins: () -> Unit, openProxy: () -> Unit, openThe
             confirmAction = null
             when (action) {
                 ConfirmKind.UPDATE_FILTERS -> task("正在更新拦截列表…", "拦截列表已检查更新") { api.post("/control/filtering/refresh", JSONObject().put("whitelist", false)) }
-                ConfirmKind.CLEAR_CACHE -> task("正在清除 DNS 缓存…", "DNS 缓存已清除") { api.post("/control/cache_clear", JSONObject()) }
+                ConfirmKind.CLEAR_CACHE -> task("正在清除 DNS 缓存…", "DNS 缓存已清除") { if (!flushDnsCaches(api)) throw IOException("部分 DNS 缓存未刷新") }
                 ConfirmKind.CLEAR_LOGS -> task("正在清理日志…", "模块日志已清理") { val result = control.execute("logs-clean"); check(result.code == 0) { result.output } }
                 ConfirmKind.RESTART -> task("正在重启模块…", "模块重启完成") { val result = control.execute("restart"); check(result.code == 0) { result.output } }
                 ConfirmKind.RECOVER -> task("正在恢复系统网络…", "系统网络已恢复") { val result = control.execute("recover"); check(result.code == 0) { result.output } }
@@ -2524,11 +2537,12 @@ private fun CustomRulesPage() {
         busy = true
         val result = withContext(Dispatchers.IO) { runCatching {
             api.post("/control/filtering/set_rules", JSONObject().put("rules", JSONArray(next.map(EditableRule::value))))
+            flushDnsCaches(api)
         } }
-        result.onSuccess {
+        result.onSuccess { flushed ->
             if (replaceUi) { rules.clear(); rules.addAll(next) }
             error = null
-            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, ruleSavedMessage(message, flushed), Toast.LENGTH_SHORT).show()
             if (scrollTo != null && rules.isNotEmpty()) listState.animateScrollToItem(scrollTo.coerceIn(rules.indices))
         }.onFailure { error = friendlyError(it); if (!replaceUi) load() }
         busy = false

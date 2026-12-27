@@ -128,7 +128,7 @@ static void send_error(int fd, int code, const char *message) {
  */
 static int valid_action(const char *action) {
     static const char *actions[] = {
-        "apps-get", "apps-profiles", "apps-add", "apps-remove",
+        "dns-flush", "apps-get", "apps-profiles", "apps-add", "apps-remove",
         "start", "stop", "restart", "status", "rules", "recover", "filter-seed",
         "proxy-enable", "proxy-disable", "proxy-status", "proxy-sync",
         "proxy-paths", "proxy-path-add", "proxy-path-delete",
