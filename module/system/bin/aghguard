@@ -130,11 +130,13 @@ agh_apply_inbound() {
   fi
   agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" > "$RUN_DIR/check.log" 2>&1 || return 1
   "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" PUT "/configs?force=true" "{\"path\":\"$CONFIG_YAML\"}" >> "$LOG_FILE" 2>&1 || return 1
+  # Older plugins have no native DNS readiness probe.
+  if command -v wait_mihomo_dns >/dev/null 2>&1; then wait_mihomo_dns || return 1; fi
   enable_proxy_rules || return 1
   if [ "$dns_port" = "$old_dns" ] && [ "$(cat "$SYNERGY_FILE" 2>/dev/null)" = active ] && is_agh_running; then
     ensure_agh_dns_exempt_mihomo
   else
-    apply_dns_mode
+    apply_dns_mode clean ready || return 1
   fi
   return 0
 }

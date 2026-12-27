@@ -11,6 +11,8 @@
 
 #define _GNU_SOURCE
 
+#include <arpa/inet.h>
+#include <poll.h>
 #include <errno.h>
 #include <grp.h>
 #include <limits.h>
@@ -33,6 +35,44 @@ static int parse_id(const char *text, unsigned long *out) {
     if (errno != 0 || end == text || *end != '\0' || value > 4294967294UL) return -1;
     *out = value;
     return 0;
+}
+
+/* Probe both transports on loopback, independent of Internet availability.
+ * A live controller alone does not imply that Mihomo has bound its DNS port. */
+static int dns_ready(const char *port) {
+    unsigned long number;
+    if (parse_id(port, &number) || number == 0 || number > 65535) return 64;
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_port = htons((uint16_t)number),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+    };
+    int udp = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (udp < 0) return 1;
+    int tcp = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int rc = 1;
+    unsigned char query[] = {
+        0,0, 1,0, 0,1, 0,0, 0,0, 0,0, 9,'l','o','c','a','l','h','o','s','t',0, 0,1, 0,1
+    };
+    unsigned char reply[512];
+    query[0] = (unsigned char)(getpid() >> 8);
+    query[1] = (unsigned char)getpid();
+    if (tcp < 0 || connect(udp, (struct sockaddr *)&addr, sizeof(addr)) ||
+        (connect(tcp, (struct sockaddr *)&addr, sizeof(addr)) && errno != EINPROGRESS)) goto done;
+    struct pollfd event = {.fd = tcp, .events = POLLOUT};
+    int error = 0;
+    socklen_t size = sizeof(error);
+    if (poll(&event, 1, 80) <= 0 || getsockopt(tcp, SOL_SOCKET, SO_ERROR, &error, &size) ||
+        error || send(udp, query, sizeof(query), 0) != (ssize_t)sizeof(query)) goto done;
+    event.fd = udp;
+    event.events = POLLIN;
+    if (poll(&event, 1, 80) > 0 &&
+        recv(udp, reply, sizeof(reply), MSG_DONTWAIT) >= (ssize_t)sizeof(query) &&
+        !memcmp(query, reply, 2) && (reply[2] & 0x80) &&
+        !memcmp(query + 12, reply + 12, sizeof(query) - 12)) rc = 0;
+done:
+    close(udp);
+    if (tcp >= 0) close(tcp);
+    return rc;
 }
 
 static void raise_nofile_limit(void) {
@@ -140,6 +180,8 @@ int main(int argc, char **argv) {
     gid_t groups[2];
     size_t ngroups = 1;
 
+    if (argc == 3 && !strcmp(argv[1], "--dns-ready"))
+        return dns_ready(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--totals"))
         return unix_http_request(argv[2], "TOTALS", "/connections", NULL);
     if (argc >= 5 && strcmp(argv[1], "--unix-req") == 0) {

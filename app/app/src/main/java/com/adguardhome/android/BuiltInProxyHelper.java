@@ -572,8 +572,8 @@ public final class BuiltInProxyHelper {
             }
         }
         if (upstreams.isEmpty()) {
-            upstreams.add("https://1.12.12.12/dns-query");
-            upstreams.add("https://120.53.53.53/dns-query");
+            upstreams.add("https://223.5.5.5/dns-query");
+            upstreams.add("https://223.6.6.6/dns-query");
         }
 
         boolean restoredViaApi = false;

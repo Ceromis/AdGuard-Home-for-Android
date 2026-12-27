@@ -260,8 +260,56 @@ port_listening() {
   ss -ln 2>/dev/null | grep -qE "[:.]${port}([[:space:]]|$)"
 }
 
-# Only extend the simplified, managed subscription profile. A standalone
-# url-test group consumes the same filtered providers, never its parent.
+# The controller can answer /version before UDP and TCP DNS have bound.
+# Probe localhost only at handoffs, never as a periodic Internet health check.
+wait_mihomo_dns() {
+  local tries=0
+  while [ "$tries" -lt 15 ]; do
+    "$AGHRUN_BIN" --dns-ready "$dns_port" >/dev/null 2>&1 && return 0
+    tries=$((tries+1))
+    portable_sleep 0.08
+  done
+  log "Mihomo DNS not ready on loopback:$dns_port; keeping original DNS"
+  return 1
+}
+
+# Match the complete old resolver sections, not individual user-entered
+# addresses. The subscription section, custom rules and other DNS keys stay.
+migrate_proxy_dns() {
+  local tmp="$RUN_DIR/doh.$$" template="$TEMPLATE_DIR/config.yaml"
+  [ -s "$template" ] && grep -Fq 'https://1.12.12.12:443/dns-query#' "$CONFIG_YAML" || return 0
+  awk '
+    FNR==1 {pass++; dns=0; copy=0}
+    /^[^[:space:]#]/ {dns=($0=="dns:"); copy=0}
+    dns && /^  [^ ]/ {copy=($0 ~ /^  (proxy-server-nameserver|nameserver-policy|direct-nameserver):$/)}
+    copy && NF && !/^[ ]*#/ {
+      if (pass==1) {
+        new[++n]=$0
+        old=$0
+        sub("https://101[.]226[.]4[.]6:", "https://1.12.12.12:",old)
+        sub("https://218[.]30[.]118[.]6:", "https://120.53.53.53:",old)
+        if(old=="    - 223.5.5.5") old="    - 1.12.12.12"
+        prev[n]=old
+      } else {
+        if ($0!=prev[++i]) exit 3
+        $0=new[i]
+      }
+    }
+    pass==2 {print}
+    END {if (!n || i!=n) exit 3}
+  ' "$template" "$CONFIG_YAML" > "$tmp" || { rm -f "$tmp"; return 0; }
+  if chmod 600 "$tmp" && agh_validate_profile "$MIHOMO_BIN" "$PROXY_DIR" -f "$tmp" > "$RUN_DIR/check.log" 2>&1 &&
+     mv -f "$tmp" "$CONFIG_YAML"; then
+    selector_validated=1
+    log "updated stock proxy resolvers"
+  else
+    rm -f "$tmp"
+    log "proxy resolver migration deferred"
+  fi
+}
+
+# Only extend the simplified, managed subscription profile. The url-test
+# group consumes the same filtered providers, never its parent.
 prepare_selection() {
   local tmp="$RUN_DIR/selector.$$" active=0
   grep -q '^# >>> AGH_PROXY_SUBS_BEGIN >>>' "$CONFIG_YAML" || return 0
@@ -319,7 +367,7 @@ start_mihomo() {
     return 1
   fi
   if is_mihomo_running; then
-    "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" GET /version >/dev/null 2>&1 && return 0
+    "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" GET /version >/dev/null 2>&1 && wait_mihomo_dns && return 0
     echo "failed: 代理进程仍在运行，控制接口未就绪"
     return 1
   fi
@@ -354,6 +402,7 @@ start_mihomo() {
       fi
     fi
 
+    migrate_proxy_dns
     prepare_selection || return 1
     fingerprint=$(sha256sum "$CONFIG_YAML" "$PLUGIN_DIR/plugin.json" 2>/dev/null) || fingerprint=
   fi
@@ -382,6 +431,11 @@ start_mihomo() {
     fi
     if [ -S "$UNIX_SOCK" ] && "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" GET /version >/dev/null 2>&1; then
       chmod 600 "$UNIX_SOCK" 2>/dev/null || :
+      if ! wait_mihomo_dns; then
+        stop_mihomo || return 1
+        echo "failed: 代理 DNS 未就绪，已保留原 DNS"
+        return 1
+      fi
       if [ -n "$fingerprint" ] && [ "$fingerprint" != "$checked" ]; then
         printf '%s\n' "$fingerprint" > "$RUN_DIR/preflight.sha256"
       fi
@@ -579,6 +633,13 @@ install_standalone_dns_rules() {
     "$IP6TABLES" -w 5 -t mangle -A AGH_PROXY_DNS_LOC -p udp --dport 53 -j MARK --set-xmark "$MARK_ID"
     "$IP6TABLES" -w 5 -t mangle -I OUTPUT -j AGH_PROXY_DNS_LOC
   fi
+  if ! "$IPTABLES" -w 5 -t nat -C OUTPUT -j AGH_PROXY_DNS_LOC 2>/dev/null ||
+     ! "$IPTABLES" -w 5 -t nat -C AGH_PROXY_DNS_LOC -p udp --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null ||
+     ! "$IPTABLES" -w 5 -t nat -C AGH_PROXY_DNS_LOC -p tcp --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null; then
+    remove_standalone_dns_rules
+    log "standalone DNS redirect failed; original DNS retained"
+    return 1
+  fi
   log "standalone proxy DNS rules installed (port $dns_port)"
 }
 
@@ -683,6 +744,11 @@ synergy_call() {
 
 apply_dns_mode() {
   load_box_config
+  if [ "${2:-}" != ready ] && ! wait_mihomo_dns; then
+    remove_dns_synergy
+    remove_standalone_dns_rules
+    return 1
+  fi
   if is_agh_running; then
     ensure_agh_dns_exempt_mihomo
     [ "${1:-}" = clean ] || remove_standalone_dns_rules
@@ -691,9 +757,13 @@ apply_dns_mode() {
       log "AGH + Mihomo DNS synergy active (AGH -> 127.0.0.1:$dns_port)"
       return 0
     fi
-    log "AGH DNS synergy API call failed; falling back to standalone proxy DNS"
+    # Pausing filtering leaves AGH running. Do not bypass the resolver
+    # (or the app whitelist) just because its management API is warming up.
+    log "AGH API unavailable; leaving AGH in charge and retrying later"
+    echo pending > "$SYNERGY_FILE"
+    return 0
   fi
-  install_standalone_dns_rules "${1:-}"
+  install_standalone_dns_rules "${1:-}" || return 1
   echo "standalone" > "$SYNERGY_FILE"
 }
 
@@ -1130,6 +1200,12 @@ cmd_start() {
   load_box_config
   # Overlap read-only DNS discovery with core initialization. Never update
   # upstreams before the control socket is ready and the DNS exemption exists.
+  # Older hosts can boot with a saved local-only upstream before this
+  # plugin is started. Undo that handoff while the previous core is down.
+  if [ -s "$SYNERGY_BACKUP" ] && [ "$(cat "$SYNERGY_FILE" 2>/dev/null)" = active ] &&
+     ! is_mihomo_running && is_agh_running; then
+    remove_dns_synergy
+  fi
   if [ ! -f "$SYNERGY_BACKUP" ] && [ -x /system/bin/curl ]; then
     prefetched=$(mktemp "$RUN_DIR/info.XXXXXX") || prefetched=
     if [ -n "$prefetched" ]; then
@@ -1166,7 +1242,13 @@ cmd_start() {
   else
     [ -z "$prefetched" ] || rm -f "$prefetched"
     prefetched=
-    apply_dns_mode clean
+    if ! apply_dns_mode clean ready; then
+      wait "$usage_pid" || :
+      destroy_proxy_rules
+      stop_mihomo || return 1
+      echo "failed: 独立代理 DNS 规则安装失败，已回滚"
+      return 1
+    fi
   fi
   : > "$DESIRED_FILE"
   wait "$usage_pid" || :
@@ -1210,11 +1292,14 @@ cmd_reload() {
   fi
   if ! "$AGHRUN_BIN" --unix-req "$UNIX_SOCK" PUT "/configs?force=true" "{\"path\":\"$CONFIG_YAML\"}" >> "$LOG_FILE" 2>&1; then
     log "Mihomo Unix API hot reload failed; restarting core"
+    remove_dns_synergy
+    remove_standalone_dns_rules
     stop_mihomo || return 1
     start_mihomo || return 1
   fi
+  wait_mihomo_dns || { cmd_stop >/dev/null; echo "failed: 代理 DNS 重载失败，已恢复原 DNS"; return 1; }
   enable_proxy_rules || { echo "failed: 规则刷新失败"; return 1; }
-  apply_dns_mode clean
+  apply_dns_mode clean ready || return 1
   echo "reloaded"
   return 0
 }
@@ -1343,7 +1428,7 @@ cmd_apps_set() {
       cmd_reload || return 1
     else
       enable_proxy_rules || return 1
-      apply_dns_mode clean
+      apply_dns_mode clean || return 1
     fi
   fi
   echo "saved"
@@ -1425,7 +1510,11 @@ cmd_on_agh_stop() {
   fi
   if [ -f "$DESIRED_FILE" ] && is_mihomo_running; then
     load_box_config
-    install_standalone_dns_rules
+    wait_mihomo_dns && install_standalone_dns_rules || {
+      remove_standalone_dns_rules
+      echo pending > "$SYNERGY_FILE"
+      return 1
+    }
     echo "standalone" > "$SYNERGY_FILE"
   fi
 }
@@ -1434,12 +1523,11 @@ cmd_sync() {
   [ -f "$DESIRED_FILE" ] || return 0
   load_box_config
   if ! is_mihomo_running; then
-    log "mihomo crashed; attempting recovery"
-    start_mihomo || return 1
-    enable_proxy_rules || return 1
-    apply_dns_mode clean
-    sample_usage force
-    return 0
+    log "mihomo crashed; restoring original DNS before recovery"
+    remove_dns_synergy
+    destroy_proxy_rules
+    cmd_start
+    return $?
   fi
   sample_usage tick
   sync_local_ips
@@ -1447,7 +1535,7 @@ cmd_sync() {
     log "proxy iptables rules drifted; rebuilding"
     enable_proxy_rules || return 1
     apply_dns_mode clean
-    return 0
+    return $?
   fi
   local cur_syn
   cur_syn=$(cat "$SYNERGY_FILE" 2>/dev/null)
@@ -1455,7 +1543,10 @@ cmd_sync() {
     ensure_agh_dns_exempt_mihomo
     [ "$cur_syn" = "active" ] || apply_dns_mode
   else
-    [ "$cur_syn" = "standalone" ] || apply_dns_mode
+    if [ "$cur_syn" != standalone ] ||
+       ! "$IPTABLES" -w 5 -t nat -C OUTPUT -j AGH_PROXY_DNS_LOC 2>/dev/null; then
+      apply_dns_mode
+    fi
   fi
 }
 

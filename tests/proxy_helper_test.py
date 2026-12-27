@@ -130,7 +130,7 @@ def check_helper_java() -> None:
         shutil.copy2(ROOT / "module" / "AdGuardHome.yaml", agh_yaml)
         # Simulate AGH modified to 127.0.0.1:1053 and port 1 (unreachable API)
         modified = agh_yaml.read_text(encoding="utf-8").replace("127.0.0.1:3000", "127.0.0.1:1")
-        modified = modified.replace("https://1.12.12.12/dns-query", "127.0.0.1:1053")
+        modified = modified.replace("https://223.5.5.5/dns-query", "127.0.0.1:1053")
         modified = modified.replace("cache_ttl_min: 600", "cache_ttl_min: 0")
         agh_yaml.write_text(modified, encoding="utf-8")
         backup = tmp_path / "backup.conf"

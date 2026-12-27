@@ -15,11 +15,11 @@ old_dns="""  fallback_dns:
 """
 def replace_block(s,start,end,body):
     return s[:s.index(start)] + body + s[s.index(end,s.index(start)):]
-def migrate(s, verified=False):
+def migrate(s, verified=False, dns_only=False):
     with tempfile.TemporaryDirectory() as tmp:
         f=Path(tmp)/"live.yaml"
         f.write_text(s,encoding="utf8",newline="\n")
-        cmd=[awk, "-v", f"stock_prefix={int(verified)}", "-f", script, template, f, f]
+        cmd=[awk, "-v", f"stock_prefix={int(verified)}", "-v", f"dns_only={int(dns_only)}", "-f", script, template, f, f]
         return subprocess.check_output(cmd).decode("utf8").replace("\r\n","\n")
 
 
@@ -40,7 +40,10 @@ assert "user_rules: []" in stock
 assert migrate(stock)==stock
 
 # Simulate the previous template without vendoring another copy of its 1,308 entries.
-old=replace_block(stock,"  fallback_dns:","  upstream_mode:",old_dns)
+prior=stock.replace("223.5.5.5/dns-query","1.12.12.12/dns-query").replace("223.6.6.6/dns-query","120.53.53.53/dns-query")
+assert "1.12.12.12/dns-query" in prior and "1.12.12.12/dns-query" not in stock
+assert migrate(prior)==stock
+old=replace_block(prior,"  fallback_dns:","  upstream_mode:",old_dns)
 for name in ["block","allow"]:
     url=next(line for line in old.splitlines() if line.endswith(f"/main/rules/{name}.txt"))
     begin=old.rindex("  - enabled:",0,old.index(url))
@@ -74,6 +77,45 @@ custom=old.replace("cache_ttl_min: 600","cache_ttl_min: 65").replace("cache_opti
 assert "cache_ttl_min: 65" in migrate(custom) and "cache_optimistic: false" in migrate(custom)
 collision=with_rules(legacy).replace("1721861846","1797552001")
 assert legacy in migrate(collision,True) and "/rules/block.txt" not in migrate(collision,True)
-print("Subscription and migration checks passed")
+# The previous migration may have run already. Never re-add subscriptions.
+dns_only=migrate(old, dns_only=True)
+assert "/main/rules/allow.txt" not in dns_only
+assert "223.5.5.5/dns-query" in dns_only and "120.53.53.53/dns-query" not in dns_only
+for altered in (prior.replace("120.53.53.53","192.0.2.3"),
+                prior.replace("101.101.101.101","192.0.2.4"),
+                prior.replace("load_balance","parallel"),
+                prior.replace('upstream_dns_file: ""','upstream_dns_file: /custom')):
+    assert migrate(altered, dns_only=True)==altered
+def cold(source, backup):
+    with tempfile.TemporaryDirectory() as tmp:
+        live=Path(tmp)/"config.yaml"
+        saved=Path(tmp)/"backup.conf"
+        live.write_text(source, encoding="utf8", newline="\n")
+        saved.write_text(backup, encoding="utf8", newline="\n")
+        return subprocess.run([awk, "-v", "target=127.0.0.1:1053", "-f",
+                               module/"system/etc/agh-restore-dns.awk", saved, live, live],
+                              capture_output=True, text=True, encoding="utf8")
+
+
+# After a crash only a previously managed local-only handoff can be replaced.
+stale=replace_block(stock, "  upstream_dns:", "  upstream_dns_file:",
+                    "  upstream_dns:\n    - 127.0.0.1:1053\n")
+stale=replace_block(stale, "  fallback_dns:", "  upstream_mode:", "  fallback_dns: []\n")
+stale=stale.replace("cache_ttl_min: 600","cache_ttl_min: 0")
+backup="mode=parallel\ncache_ttl_min=65\nupstream=https://dns.example/dns-query?a=1\nfallback=192.0.2.1\n"
+recovered=cold(stale, backup)
+assert recovered.returncode==0 and "127.0.0.1:1053" not in recovered.stdout
+for field in ("https://dns.example/dns-query?a=1", "192.0.2.1", "cache_ttl_min: 65", "upstream_mode: parallel"):
+    assert field in recovered.stdout
+assert migrate(recovered.stdout, dns_only=True)==recovered.stdout
+for untouched in (stock, recovered.stdout, stale.replace("1053","1054"),
+                  stale.replace('upstream_dns_file: ""','upstream_dns_file: /custom'),
+                  stale.replace("1053","1053\n    - 192.0.2.1")):
+    result=cold(untouched, backup)
+    assert result.returncode==3 and not result.stdout
+for invalid in ("mode=parallel\n", backup+"upstream=127.0.0.1:1053\n"):
+    result=cold(stale, invalid)
+    assert result.returncode==2 and not result.stdout
+print("Subscription, migration and cold DNS recovery checks passed")
 
 

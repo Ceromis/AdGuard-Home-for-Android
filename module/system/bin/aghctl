@@ -1389,13 +1389,15 @@ has_current_launch_environment() {
 
 # Apply the release delta just once. Never replace user choices on later starts.
 refresh_defaults_20261218() {
-  local candidate=$CONFIG.defaults.$$ backup=$CONFIG.pre-20261218.bak
+  local candidate=$CONFIG.defaults.$$ backup=$DATA_DIR/work/backups/AdGuardHome.yaml.pre-doh-20261227.bak
   local script=$MODDIR/system/etc/agh-defaults.awk check changed=1
-  [ "$(state_get defaults_ceromis_20261218)" != 1 ] || return 1
+  local dns_only=0
+  [ "$(state_get defaults_ceromis_20261218)" != 1 ] || dns_only=1
+  [ "$dns_only" = 0 ] || [ "$(state_get defaults_doh_20261227)" != 1 ] || return 1
   [ -s "$script" ] && [ -s "$CONFIG" ] || return 2
   local digest stock_prefix=0
   # Only remove the original 1308 factory entries. Keep appended personal rules.
-  if [ -s "$FILTER_CACHE_DIR/1797552001.txt" ] && [ -s "$FILTER_CACHE_DIR/1797552002.txt" ]; then
+  if [ "$dns_only" = 0 ] && [ -s "$FILTER_CACHE_DIR/1797552001.txt" ] && [ -s "$FILTER_CACHE_DIR/1797552002.txt" ]; then
     digest=$(awk '
       /^user_rules:[ \t]*$/ { inside=1; next }
       inside && /^[^[:space:]#]/ { exit }
@@ -1408,7 +1410,7 @@ refresh_defaults_20261218() {
     ' "$CONFIG" | sha256sum 2>/dev/null)
     [ "${digest%% *}" = 4098c90e0d0929d811718a813b7cacd2527c06976f5b012deecd8e625b588d5e ] && stock_prefix=1
   fi
-  (umask 077; awk -v stock_prefix="$stock_prefix" -f "$script" "$TEMPLATE_CONFIG" "$CONFIG" "$CONFIG" > "$candidate") ||
+  (umask 077; awk -v dns_only="$dns_only" -v stock_prefix="$stock_prefix" -f "$script" "$TEMPLATE_CONFIG" "$CONFIG" "$CONFIG" > "$candidate") ||
     { rm -f "$candidate"; return 2; }
   if ! cmp -s "$candidate" "$CONFIG"; then
     check=$(mktemp -d "$DATA_DIR/work/check-defaults.XXXXXX") || { rm -f "$candidate"; return 2; }
@@ -1420,16 +1422,20 @@ refresh_defaults_20261218() {
     fi
     rm -rf "$check"
     if [ ! -e "$backup" ]; then
-      (umask 077; cp "$CONFIG" "$backup.tmp.$$" && mv "$backup.tmp.$$" "$backup") ||
+      (umask 077; mkdir -p "$DATA_DIR/work/backups" && cp "$CONFIG" "$backup.tmp.$$" && mv "$backup.tmp.$$" "$backup") ||
         { rm -f "$candidate" "$backup.tmp.$$"; return 2; }
     fi
     chmod 600 "$candidate" && mv -f "$candidate" "$CONFIG" || { rm -f "$candidate"; return 2; }
-    log "updated matching stock DNS or filter defaults (20261218)"
+    log "updated matching stock DNS or filter defaults (20261227)"
     changed=0
   else
     rm -f "$candidate"
   fi
-  state_set defaults_ceromis_20261218 1 || log "could not record defaults migration"
+  [ "$dns_only" = 1 ] || state_set defaults_ceromis_20261218 1 || log "could not record defaults migration"
+  # Never mark the temporary proxy upstream as a completed migration.
+  if [ ! -f "$DATA_DIR/proxy/run/agh-dns-backup.conf" ]; then
+    state_set defaults_doh_20261227 1 || log "could not record DoH migration"
+  fi
   return "$changed"
 }
 
@@ -1629,6 +1635,54 @@ set_http_port() {
 #
 # 返回：0 = 成功（输出 "running"），1 = 失败（输出 "failed"）
 # ------------------------------------------------------------------------------
+# A power loss can persist the proxy-only upstream across boots. Restore
+# before AGH binds 5353, irrespective of whether the plugin is installed.
+restore_cold_dns() (
+  local run=$DATA_DIR/proxy/run saved port tmp rc=0
+  saved=$run/agh-dns-backup.conf
+  [ -s "$saved" ] || [ "$(cat "$run/dns_synergy" 2>/dev/null)" = active ] || exit 0
+  [ ! -L "$saved" ] && [ ! -L "$CONFIG" ] || exit 1
+  port=$(awk -F= '$1=="dns_port" {gsub(/"/,"",$2); print $2; exit}' "$DATA_DIR/proxy/box.config" 2>/dev/null) || port=1053
+  case "$port" in ""|*[!0-9]*) port=1053 ;; esac
+  umask 077
+  tmp=$(mktemp -d "$DATA_DIR/work/cold-dns.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  cp "$CONFIG" "$tmp/original" || exit 1
+  if [ -s "$saved" ]; then
+    cp "$saved" "$tmp/saved" || exit 1
+  else
+    # A managed handoff with a missing backup must not strand the resolver.
+    awk '/^dns:/{dns=1;next} /^[^ ]/{dns=0}
+      dns && /^  [a-z_]+:/{key=""}
+      dns && /^  upstream_dns:/{key="upstream"}
+      dns && /^  fallback_dns:/{key="fallback"}
+      dns && /^  cache_ttl_min:/{print "cache_ttl_min=" $2}
+      dns && /^  upstream_mode:/{print "mode=" $2}
+      key && /^    - / {print key "=" $2}' "$TEMPLATE_CONFIG" > "$tmp/saved" || exit 1
+  fi
+  [ -s "$tmp/saved" ] || exit 1
+  awk -v target="127.0.0.1:$port" -f "$MODDIR/system/etc/agh-restore-dns.awk" \
+    "$tmp/saved" "$tmp/original" "$tmp/original" > "$tmp/config.yaml" || rc=$?
+  case "$rc" in
+    0) "$AGH_BIN" --no-check-update --check-config -c "$tmp/config.yaml" -w "$tmp" >> "$LOG_FILE" 2>&1 || exit 1 ;;
+    3) log "live upstream no longer matches managed handoff; keeping current DNS" ;;
+    *) exit 1 ;;
+  esac
+  cmp -s "$CONFIG" "$tmp/original" || exit 1
+  if [ -s "$saved" ]; then
+    cmp -s "$tmp/saved" "$saved" || exit 1
+    mkdir -p "$DATA_DIR/work/backups" && cp "$tmp/saved" "$tmp/archive" &&
+      mv -f "$tmp/archive" "$DATA_DIR/work/backups/last-proxy-dns.conf" || exit 1
+  fi
+  if [ "$rc" = 0 ]; then
+    chmod 600 "$tmp/config.yaml" && mv -f "$tmp/config.yaml" "$CONFIG" || exit 1
+    log "restored DNS before AGH startup; awaiting a ready proxy"
+  fi
+  rm -f "$saved" "$run/dns_synergy"
+  if [ ! -x "$BOX_CTL" ]; then rm -f "$run/desired"; fi
+  exit 0
+)
+
 start() {
   mkdir -p "$DATA_DIR/work" "$DATA_DIR/work/data/filters" "$DATA_DIR/logs"
   chmod 700 "$DATA_DIR" "$DATA_DIR/work" "$DATA_DIR/work/data" "$DATA_DIR/work/data/filters" 2>/dev/null
@@ -1644,16 +1698,10 @@ start() {
     echo "$config_error"
     return 1
   }
-  # A previous bundled or removed proxy may have left a local-only upstream.
-  local saved_dns=$DATA_DIR/proxy/run/agh-dns-backup.conf
-  if [ ! -x "$BOX_CTL" ] && [ -s "$saved_dns" ] && ! is_running; then
-    if resolver_helper && CLASSPATH="$DNS_HELPER_APK" "$APP_PROCESS" /system/bin com.adguardhome.android.BuiltInProxyHelper agh-synergy-disable "$CONFIG" "$saved_dns" >> "$LOG_FILE" 2>&1; then
-      rm -f "$DATA_DIR/proxy/run/dns_synergy" "$DATA_DIR/proxy/run/desired"
-      log "restored DNS upstreams after proxy removal"
-    else
-      log "proxy DNS restore failed; backup retained"
-      return 1
-    fi
+  if ! is_running && ! restore_cold_dns; then
+    log "invalid or changing proxy DNS backup; original preserved"
+    echo "failed: 代理 DNS 备份恢复失败，已保留原配置"
+    return 1
   fi
   state_set disabled_boot_id ''
   # Restore a resolver takeover left by a crash before changing interception.

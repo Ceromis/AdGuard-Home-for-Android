@@ -70,9 +70,10 @@ FNR==1 {
         prev=" https://123.125.81.6/dns-query https://101.101.101.101/dns-query"
         beta7=(current["upstream_dns"]==" https://1.12.12.12/dns-query https://120.53.53.53/dns-query" &&
                current["fallback_dns"]==" https://101.226.4.6/dns-query https://218.30.118.6/dns-query https://123.125.81.6/dns-query")
-        standard=(current["upstream_dns"]==defaults["upstream_dns"] && current["fallback_dns"]==prev)
+        prior=" https://1.12.12.12/dns-query https://120.53.53.53/dns-query https://101.226.4.6/dns-query https://218.30.118.6/dns-query"
+        standard=(current["upstream_dns"]==prior && (current["fallback_dns"]==prev || current["fallback_dns"]==defaults["fallback_dns"]))
         migrate_dns=(!custom && (standard || beta7) && block["fallback_dns"]!="" && block["upstream_dns"]!="")
-        for (k in seed) {
+        if (!dns_only) for (k in seed) {
             if (at[k] && !(url[k] in known) && !(id[k] in used)) {
                 insert[at[k]]=k
                 adds++
